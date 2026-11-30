@@ -366,6 +366,34 @@ class Store:
         )
         self.conn.commit()
 
+    def set_matchup_span(
+        self, league_id: str, period_index: int, period_start: str, period_end: str
+    ) -> bool:
+        """Update a matchup period's span from Yahoo's calendar; True when it changed.
+
+        Yahoo re-spans matchup weeks around schedule oddities — live 2026-11-30: the
+        NBA-Cup quarterfinal break stretched week 7 from Nov 30..Dec 6 to Nov 30..Dec
+        13, and every game/lineup read keyed to the old period_end under-priced the
+        week. The calendar is league-wide: one update covers every team's row for the
+        period.
+        """
+        row = self.conn.execute(
+            """SELECT period_start, period_end FROM matchups
+               WHERE league_id = ? AND period_index = ? LIMIT 1""",
+            (league_id, period_index),
+        ).fetchone()
+        if row is None:
+            return False
+        if row["period_start"] == period_start and row["period_end"] == period_end:
+            return False
+        self.conn.execute(
+            """UPDATE matchups SET period_start = ?, period_end = ?
+               WHERE league_id = ? AND period_index = ?""",
+            (period_start, period_end, league_id, period_index),
+        )
+        self.conn.commit()
+        return True
+
     # --- as-of reads (outcomes/availability/rosters gated by <= as_of) -------
     def results_asof(self, as_of: str, season: str | None = None) -> list[Game]:
         q = "SELECT * FROM games WHERE game_date <= ?"

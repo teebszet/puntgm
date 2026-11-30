@@ -111,6 +111,60 @@ def _remaining_lineup_dates(
     return out or [today]
 
 
+def yahoo_matchup_calendar_refresh(
+    store, league: str, today: str
+) -> tuple[list[str], bool]:
+    """One credentialed Yahoo pass: the league's matchup calendar (week spans).
+
+    The matchups table is written only at import time, so when Yahoo re-spans a week
+    (live 2026-11-30: the NBA-Cup quarterfinal break stretched week 7 from
+    Nov 30..Dec 6 to Nov 30..Dec 13) the store keeps the stale 7-day span and every
+    games-remaining price, per-date lineup read, and projection window keyed to
+    ``period_end`` silently under-counts. Yahoo's ``team/{key}/matchups`` carries the
+    real span of every week; one call covers the league-wide calendar. On a 401 the
+    access token is refreshed once, same as the other credentialed wires. Returns
+    ``(log lines, changed)``; raises when both attempts fail.
+    """
+    league_key = league.removeprefix("yahoo-")
+    from fantasy_gm.data.yahoo_fetch import fetch_team_matchup_calendar, refresh_token_from_files
+
+    token_path = Path("data/yahoo_access_token.txt")
+    team = store.conn.execute(
+        "SELECT team_id FROM teams WHERE league_id = ? ORDER BY team_id LIMIT 1",
+        (f"yahoo-{league_key}",),
+    ).fetchone()
+    if team is None:
+        return [f"yahoo matchup calendar: no teams in store for {league_key}"], False
+    team_id = str(team["team_id"])
+
+    def _fetch(token: str) -> dict[int, tuple[str, str]]:
+        return fetch_team_matchup_calendar(
+            league_key, team_id, token,
+            save_path=f"data/raw_cache/yahoo_matchup_calendar_live.json",
+        )
+
+    token = token_path.read_text().strip()
+    try:
+        spans = _fetch(token)
+    except RuntimeError as exc:
+        if "401" not in str(exc):
+            raise
+        token = refresh_token_from_files(
+            token_path=token_path,
+            pkce_path=Path("data/yahoo_pkce.json"),
+            secret_path=Path("data/yahoo_token.json"))
+        spans = _fetch(token)
+
+    store_league = f"yahoo-{league_key}"
+    lines: list[str] = []
+    changed = False
+    for week, (start, end) in sorted(spans.items()):
+        if store.set_matchup_span(store_league, week, start, end):
+            changed = True
+            lines.append(f"yahoo matchup calendar: week {week} span -> {start}..{end}")
+    return lines, changed
+
+
 def yahoo_credentialed_refresh(
     store, league: str, today: str
 ) -> tuple[list[str], bool]:
@@ -260,6 +314,18 @@ def run_refresh_wires(
     except Exception as exc:  # noqa: BLE001 - a dead wire is visible, never fatal
         heartbeat["rows"] = None
         log(f"nba playerindex wire failed: {exc}")
+    # The matchup calendar heals FIRST: the credentialed pass's per-date lineup reads
+    # run through the active matchup's period_end, so a re-spanned week (Yahoo
+    # stretches weeks around NBA-Cup breaks, live 2026-11-30) must be updated before
+    # those reads are fetched.
+    try:
+        cal_lines, cal_changed = yahoo_matchup_calendar_refresh(store, league, today)
+        for line in cal_lines:
+            log(line)
+        if cal_changed:
+            changed = True  # projections, dated lineup reads and games-remaining key to the spans
+    except Exception as exc:  # noqa: BLE001 - a dead wire is visible, never fatal
+        log(f"yahoo matchup calendar wire failed: {exc}")
     try:
         lines, yahoo_changed = yahoo_credentialed_refresh(store, league, today)
         for line in lines:
