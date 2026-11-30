@@ -55,6 +55,10 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:8px;
           padding:10px 12px; margin-bottom:14px; }
   .card .tscroll { border:0; background:transparent; }
+  tr.sbowner td { background:#182331; }
+  tr.sbreal td { box-shadow: inset 0 2px 0 var(--link), inset 0 -2px 0 var(--link); }
+  tr.sbreal td:first-child { box-shadow: inset 2px 0 0 var(--link), inset 0 2px 0 var(--link), inset 0 -2px 0 var(--link); }
+  tr.sbreal td:last-child { box-shadow: inset -2px 0 0 var(--link), inset 0 2px 0 var(--link), inset 0 -2px 0 var(--link); }
   section[hidden] { display:none; }
   .err { color:var(--bad); }
   .foot { color:var(--mut); font-size:12px; margin-top:8px; }
@@ -258,104 +262,146 @@ async function loadSchedule() {
   } catch (err) { deny(el, err); }
 }
 
-/* ---- scoreboard (all-pairs weekly matrix + week selector) ------------- */
-const SB = { cache: {} };
+/* ---- scoreboard (per-team weekly tables, Tim's 2026-11-30 spec) ------- */
+/* Two selects: week → 12 tables (one per team, mine first); team → one table
+   per week, all from that team's perspective. Cells carry the actual per-cat
+   numbers (Yahoo actuals on completed weeks, projected end-of-week totals on
+   the live one), filled by the row team's W/L/D in that cat vs the table
+   owner; the owner's real-matchup row is blue-bordered. */
+const SB = { cache: {}, week: null, team: '' };
 
-function sbRecFor(d, aId, bId) {
-  const p = d.pairs.find(x => (x.a === aId && x.b === bId) || (x.b === aId && x.a === bId));
-  if (!p) return null;
-  const parts = p.record.split('-').map(Number);
-  const w = parts[0], l = parts[1], t = parts[2] || 0;
-  const rowFirst = p.a === aId;
-  return { w: rowFirst ? w : l, l: rowFirst ? l : w, t, real: p.real, pair: p,
-           swapped: !rowFirst };
+async function sbFetch(week) {
+  const key = week || 'live';
+  if (!SB.cache[key]) {
+    SB.cache[key] = await api('/api/tools/scoreboard' + (week ? '?week=' + week : ''));
+  }
+  return SB.cache[key];
 }
 
-function sbMark(cat, av, bv, wp) {
-  if (wp !== null) return wp > 50 ? 'W' : wp < 50 ? 'L' : 'T';
-  const m = (cat === 'tov' ? -1 : 1) * (av - bv);
-  return m > 0 ? 'W' : m < 0 ? 'L' : 'T';
+function sbPair(d, x, y) {
+  return d.pairs.find(p => (p.a === x && p.b === y) || (p.b === x && p.a === y)) || null;
 }
 
-function sbShort(s) { return s.length > 18 ? s.slice(0, 17) + '…' : s; }
+// Win % from ofTeam's side of the pair for one cat — null on completed weeks.
+function sbWp(d, pair, cat, ofTeam) {
+  const r = pair.cats.find(x => x.category === cat);
+  if (!r || r.win_prob === undefined) return null;
+  const wp = Math.round(r.win_prob * 100);
+  return pair.a === ofTeam ? wp : 100 - wp;
+}
 
-function sbDetail(d, aId, bId) {
-  const rec = sbRecFor(d, aId, bId);
-  if (!rec) return '';
-  const nameOf = Object.fromEntries(d.teams.map(t => [t.team_id, t.name]));
-  const gr = Object.fromEntries(d.teams.map(t => [t.team_id, t.games_remaining]));
-  const live = d.status === 'live';
-  const A = nameOf[aId], B = nameOf[bId];
-  const rows = rec.pair.cats.map(r => {
-    const av = rec.swapped ? r.b : r.a, bv = rec.swapped ? r.a : r.b;
-    const asd = rec.swapped ? r.b_std : r.a_std, bsd = rec.swapped ? r.a_std : r.b_std;
-    const wp = live ? (rec.swapped ? 100 - Math.round(r.win_prob * 100)
-                                   : Math.round(r.win_prob * 100)) : null;
-    const mark = sbMark(r.category, av, bv, wp);
-    return `<tr>
-      <td class="l">${esc(r.category)}</td>
-      <td><b>${dash(av)}</b>${asd !== undefined ? ' <span style="color:var(--mut)">±' + dash(asd) + '</span>' : ''}</td>
-      <td><b>${dash(bv)}</b>${bsd !== undefined ? ' <span style="color:var(--mut)">±' + dash(bsd) + '</span>' : ''}</td>
-      <td>${wp === null ? '<span style="color:var(--mut)">—</span>' : wp + '%'}</td>
-      <td><b style="color:${mark === 'W' ? 'var(--good)' : mark === 'L' ? 'var(--bad)' : 'var(--mut)'}">${mark}</b></td>
-    </tr>`;
+// The row team's result vs the table owner in one cat: 'w' | 'l' | 't' | null.
+function sbRes(d, ownerId, rowId, cat) {
+  if (rowId === ownerId) return 't';
+  const pair = sbPair(d, ownerId, rowId);
+  const v = (d.totals[rowId] || {})[cat], o = (d.totals[ownerId] || {})[cat];
+  if (d.status === 'live') {
+    const wp = pair ? sbWp(d, pair, cat, rowId) : null;
+    if (wp === null) return null;
+    return wp > 50 ? 'w' : wp < 50 ? 'l' : 't';
+  }
+  const dir = (d.directions || {})[cat] || 1;
+  return (v - o) * dir > 0 ? 'w' : (v - o) * dir < 0 ? 'l' : 't';
+}
+
+const sbFill = { w: '#1d5c38', l: '#6e2a30', t: '#313b47' };
+
+function sbSourceTag(d) {
+  if (d.status === 'live') return '<span class="chip live">projected</span>';
+  return d.source === 'yahoo' ? '<span class="chip safe">Yahoo actuals</span>'
+    : '<span class="chip q">store fallback — not Yahoo-scored</span>';
+}
+
+function sbTable(d, ownerId, heading) {
+  const meta = Object.fromEntries(d.teams.map(t => [t.team_id, t]));
+  const om = meta[ownerId];
+  if (!om) return '';
+  const order = (d.table_order && d.table_order.length === d.teams.length)
+    ? d.table_order : d.teams.map(t => t.team_id);
+  const realOpp = order.filter(y => y !== ownerId)
+    .find(y => { const p = sbPair(d, ownerId, y); return p && p.real; }) || null;
+  const rows = order.map(y => {
+    const t = meta[y];
+    if (!t) return '';
+    const own = y === ownerId;
+    const cells = d.cats.map(c => {
+      const v = (d.totals[y] || {})[c];
+      if (own) return `<td title="own totals"><b>${dash(v)}</b></td>`;
+      const pair = sbPair(d, ownerId, y);
+      const pr = pair ? pair.cats.find(x => x.category === c) : null;
+      const std = pr ? (pair.a === y ? pr.a_std : pr.b_std) : undefined;
+      const wp = pair ? sbWp(d, pair, c, y) : null;
+      const res = sbRes(d, ownerId, y, c);
+      const tip = `${esc(t.name)} vs ${esc(om.name)}: ${esc(c)} ${dash(v)}` +
+        (std !== undefined ? ' ±' + std : '') +
+        (wp !== null ? ' · ' + wp + '% to win' : '');
+      return `<td style="background:${sbFill[res] || 'transparent'}" title="${tip}"><b>${dash(v)}</b></td>`;
+    }).join('');
+    const mgr = t.manager ? esc(t.manager) : '<span style="color:var(--mut)">—</span>';
+    const you = own ? ' <span style="color:var(--mut)">(you)</span>' : '';
+    const cls = (own ? 'sbowner' : '') + (real ? ' sbreal' : '');
+    return `<tr class="${cls}">
+      <td class="l stick" title="${esc(t.team_id)}"><b>${esc(sbShort(t.name))}</b>${you}${real ? ' ◆' : ''}</td>
+      <td class="l stick">${mgr}</td>${cells}</tr>`;
   }).join('');
-  const grLine = live ? ` · games left: ${dash(gr[aId])} / ${dash(gr[bId])}` : '';
-  return `<div class="card" style="margin-top:12px">
-    <p class="meta"><b>${esc(A)} vs ${esc(B)}</b> · ${esc(rec.pair.record)}${rec.real ? ' · ◆ real matchup' : ''}${grLine}</p>
-    <div class="tscroll"><table><thead><tr><th class="l">Cat</th><th>${esc(sbShort(A))}</th>
-      <th>${esc(sbShort(B))}</th><th>win %</th><th></th></tr></thead>
+  return `<div class="card">
+    <p class="meta"><b>${esc(sbShort(om.name))}</b>${om.manager ? ' — ' + esc(om.manager) : ''}${om.team_id === d.me ? ' · <b>your team</b>' : ''}
+      · <b>${heading}</b> ${sbSourceTag(d)}</p>
+    <div class="tscroll"><table>
+      <thead><tr><th class="l stick">Team</th><th class="l stick">Manager</th>
+        ${d.cats.map(c => `<th title="${esc(c)}">${esc(sbShort(c))}</th>`).join('')}</tr></thead>
       <tbody>${rows}</tbody></table></div></div>`;
 }
 
-function sbRender(d, el) {
-  SB.cache[d.week] = d;
-  const live = d.status === 'live';
-  const source = live
-    ? `projected end-of-week totals — banked through ${esc(d.as_of)} + remaining scheduled games · same engine as the Matchup tab`
-    : d.source === 'yahoo'
-      ? `Yahoo's official weekly totals — platform-scored ground truth`
-      : `store banked tallies — Yahoo actuals not stored for this week, roster moves may misattribute`;
-  const tint = m => m > 0 ? '#1d5c38' : m < 0 ? '#6e2a30' : '#313b47';
-  const head = `<tr><th class="l stick">Week ${d.week}</th>` +
-    d.teams.map(t => `<th title="${esc(t.name)}">${esc(sbShort(t.name))}</th>`).join('') + '</tr>';
-  const body = d.teams.map(a => `<tr>
-    <td class="l stick" title="${esc(a.name)}"><b>${esc(sbShort(a.name))}</b></td>
-    ${d.teams.map(b => {
-      if (a.team_id === b.team_id) return '<td style="color:var(--mut)">·</td>';
-      const rec = sbRecFor(d, a.team_id, b.team_id);
-      const m = rec.w - rec.l;
-      const label = rec.t ? `${rec.w}-${rec.l}-${rec.t}` : `${rec.w}-${rec.l}`;
-      return `<td class="sbcell" data-a="${esc(a.team_id)}" data-b="${esc(b.team_id)}"
-        style="background:${tint(m)};cursor:pointer;${rec.real ? 'box-shadow:inset 0 0 0 1px var(--acc);' : ''}"
-        title="${esc(a.name)} vs ${esc(b.name)}: ${label}${rec.real ? ' · real matchup' : ''} — click for detail"><b>${label}</b>${rec.real ? ' ◆' : ''}</td>`;
-    }).join('')}
-  </tr>`).join('');
-  const sel = `<select id="sbweek" style="font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:3px 8px">` +
-    d.weeks.map(w => `<option value="${w.week}"${w.week === d.week ? ' selected' : ''}>Week ${w.week}${w.status === 'live' ? ' — current' : ''} · ${esc(w.start.slice(5))}→${esc(w.end.slice(5))}</option>`).join('') +
-    `</select>`;
-  el.innerHTML = `
-    <p class="meta">${sel} &nbsp;·&nbsp; ${source}</p>
-    <div class="tscroll"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>
-    <div id="sbdetail"></div>
-    <p class="foot">Cell = row team's 9-cat record vs column team${live ? ' (from win probabilities)' : ''};
-      ◆ = this week's real matchup (accent outline). Click a cell for the per-category table.
-      ${live ? 'Live-week cells move with the daily 14:30 snapshot.' : ''}</p>`;
-  $('sbweek').onchange = (e) => sbLoad(parseInt(e.target.value, 10), el);
-  el.querySelectorAll('td.sbcell').forEach(td => td.onclick = () => {
-    $('sbdetail').innerHTML = sbDetail(d, td.dataset.a, td.dataset.b);
-  });
+function sbSel(id, opts) {
+  return `<select id="${id}" style="font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:3px 8px">${opts}</select>`;
 }
 
-async function sbLoad(week, el) {
-  try {
-    const d = SB.cache[week] || await api('/api/tools/scoreboard' + (week ? '?week=' + week : ''));
-    sbRender(d, el);
-  } catch (err) { deny(el, err); }
+function sbControls(d) {
+  const wkOpts = d.weeks.map(w =>
+    `<option value="${w.week}"${(SB.week || w.week) === w.week ? ' selected' : ''}>Week ${w.week}${w.status === 'live' ? ' — current' : ''}</option>`).join('');
+  const teams = d.teams.slice();
+  const order = (d.table_order && d.table_order.length === d.teams.length)
+    ? d.table_order : teams.map(t => t.team_id);
+  teams.sort((a, b) => order.indexOf(a.team_id) - order.indexOf(b.team_id));
+  const tmOpts = '<option value="">— pick a team for its every-week view —</option>' +
+    teams.map(t => `<option value="${t.team_id}"${SB.team === t.team_id ? ' selected' : ''}>${esc(sbShort(t.name))}${t.manager ? ' · ' + esc(t.manager) : ''}</option>`).join('');
+  return `<p class="meta">Week ${sbSel('sbweek', wkOpts)} &nbsp; Team ${sbSel('sbteam', tmOpts)}</p>
+    <div id="sbbody"></div>
+    <p class="foot">Cells carry the actual per-cat numbers (live week: projected end-of-week
+      totals, same engine as the Matchup tab); fill = the row team's W/L/D in that category
+      vs the table owner. Blue border + ◆ = the week's real matchup. Week selected: one
+      table per team, yours first. Team selected: one table per week, all from that team's
+      view. Yahoo masks manager nicknames on this league — names appear once the
+      commissioner mapping is stored.</p>`;
+}
+
+async function sbRender(el) {
+  const cur = await sbFetch(SB.week);
+  el.innerHTML = sbControls(cur);
+  $('sbweek').onchange = (e) => {
+    SB.week = e.target.value ? parseInt(e.target.value, 10) : null;
+    SB.team = '';
+    sbRender(el);
+  };
+  $('sbteam').onchange = (e) => { SB.team = e.target.value; sbRender(el); };
+  const body = $('sbbody');
+  if (SB.team) {
+    const weeks = cur.weeks;
+    const ds = await Promise.all(weeks.map(w => sbFetch(w.week)));
+    body.innerHTML = weeks.map((w, i) =>
+      sbTable(ds[i], SB.team, `Week ${w.week}${w.status === 'live' ? ' — current' : ''}`)).join('');
+  } else {
+    const heading = `Week ${cur.week}${cur.status === 'live' ? ' — current' : ''}`;
+    const order = (cur.table_order && cur.table_order.length === cur.teams.length)
+      ? cur.table_order : cur.teams.map(t => t.team_id);
+    body.innerHTML = order.map(tid => sbTable(cur, tid, heading)).join('');
+  }
 }
 
 async function loadScoreboard() {
-  await sbLoad(null, $('scoreboard'));
+  const el = $('scoreboard');
+  try { await sbRender(el); } catch (err) { deny(el, err); }
 }
 
 /* ---- tabs ------------------------------------------------------------ */

@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS teams (
     league_id TEXT NOT NULL,
     team_id   TEXT NOT NULL,
     team_name TEXT NOT NULL,
+    manager_name TEXT,
     PRIMARY KEY (league_id, team_id)
 );
 
@@ -278,6 +279,18 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self.conn.commit()
+        # teams gained manager_name (2026-11-30 scoreboard manager column); databases
+        # created before it carry the old three-column shape — migrate in place. A
+        # read-only database (the deployed snapshot on Vercel) cannot take the ALTER:
+        # skip it there — reads guard on the column and the next locally-migrated
+        # snapshot ships the column to prod.
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(teams)")}
+        if "manager_name" not in cols:
+            try:
+                self.conn.execute("ALTER TABLE teams ADD COLUMN manager_name TEXT")
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                pass
         # (player, as_of, window) -> participation rate. Read-only derived data on a store
         # whose logs are static during a replay; cleared by upsert_player_logs.
         self._participation_cache: dict[tuple[str, str, int], float] = {}
@@ -355,11 +368,55 @@ class Store:
         self.conn.commit()
 
     def add_team(self, league_id: str, team_id: str, team_name: str) -> None:
+        # Upsert that preserves manager_name: a league re-create (clear_league runs
+        # before this in practice) must not silently wipe the manager column the
+        # scoreboard tools display.
         self.conn.execute(
-            "INSERT OR REPLACE INTO teams(league_id, team_id, team_name) VALUES (?,?,?)",
+            """INSERT INTO teams(league_id, team_id, team_name) VALUES (?,?,?)
+               ON CONFLICT(league_id, team_id)
+               DO UPDATE SET team_name=excluded.team_name""",
             (league_id, team_id, team_name),
         )
         self.conn.commit()
+
+    def set_team_managers(self, league_id: str,
+                          managers: dict[str, str | None]) -> None:
+        """Fill the manager column for teams that exist in the league.
+
+        Yahoo masks manager nicknames behind league privacy on this league
+        (``--hidden--`` through every endpoint, probed 2026-11-30), so names mostly
+        arrive from the curator mapping the snapshot pipeline ingests. Teams with no
+        row are skipped; unknown teams are a caller bug worth a loud print there.
+        """
+        stored = 0
+        for team_id, name in managers.items():
+            cur = self.conn.execute(
+                "UPDATE teams SET manager_name=? WHERE league_id=? AND team_id=?",
+                (name, league_id, team_id),
+            )
+            stored += cur.rowcount
+        self.conn.commit()
+        missing = sorted(set(managers) - {r[0] for r in self.conn.execute(
+            "SELECT team_id FROM teams WHERE league_id=?", (league_id,))})
+        if missing:
+            print(f"set_team_managers: no teams rows for {missing} — skipped")
+        return stored
+
+    def team_managers(self, league_id: str) -> dict[str, str | None]:
+        """team_id -> manager display name (None where not stored).
+
+        A database that predates the manager column (a deployed read-only snapshot
+        the in-place migration could not write) reads as unnamed rather than 500ing.
+        """
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(teams)")}
+        if "manager_name" not in cols:
+            return {}
+        return {
+            row["team_id"]: row["manager_name"]
+            for row in self.conn.execute(
+                "SELECT team_id, manager_name FROM teams WHERE league_id = ?",
+                (league_id,))
+        }
 
     def add_roster_event(
         self, league_id: str, team_id: str, player_id: str, action: str, known_from: str

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from fantasy_gm.config import PERCENTAGE_CATEGORIES, Config
+from fantasy_gm.config import CATEGORY_DIRECTION, PERCENTAGE_CATEGORIES, Config
 from fantasy_gm.webtools import (
     scoreboard_matrix_payload,
     scoreboard_payload,
@@ -125,3 +125,41 @@ def test_completed_teams_carry_no_games_remaining(fx):
 def test_unknown_week_is_refused(fx):
     with pytest.raises(ValueError):
         scoreboard_matrix_payload(fx.store, Config(), fx.league_id, fx.as_of, week=99)
+
+
+def test_per_team_fields_serve_the_table_view(fx):
+    """Tim's 2026-11-30 spec: the per-team tables render from served totals,
+    directions, and the signed-in team's ordering — no client-side recomputation."""
+    d = scoreboard_matrix_payload(fx.store, Config(), fx.league_id, fx.as_of)
+    teams = [t["team_id"] for t in d["teams"]]
+    assert set(d["totals"]) == set(teams)
+    for p in d["pairs"]:
+        for r in p["cats"]:
+            assert d["totals"][p["a"]][r["category"]] == pytest.approx(r["a"], abs=0.011)
+            assert d["totals"][p["b"]][r["category"]] == pytest.approx(r["b"], abs=0.011)
+    assert d["directions"] == {c: CATEGORY_DIRECTION[c] for c in CATS}
+    assert all(t["manager"] is None for t in d["teams"])
+
+    d2 = scoreboard_matrix_payload(fx.store, Config(), fx.league_id, fx.as_of,
+                                   me_team=teams[0])
+    assert d2["me"] == teams[0]
+    assert d2["table_order"][0] == teams[0]
+    assert sorted(d2["table_order"]) == sorted(teams)
+
+
+def test_unknown_me_team_is_dropped(fx):
+    d = scoreboard_matrix_payload(fx.store, Config(), fx.league_id, fx.as_of,
+                                  me_team="not-a-team")
+    assert d["me"] is None
+    assert d["table_order"] == [t["team_id"] for t in d["teams"]]
+
+
+def test_managers_carry_through_the_payload(fx):
+    d = scoreboard_matrix_payload(fx.store, Config(), fx.league_id, fx.as_of)
+    teams = [t["team_id"] for t in d["teams"]]
+    fx.store.set_team_managers(fx.league_id, {teams[0]: "Ada", teams[1]: "Ben"})
+    d2 = scoreboard_matrix_payload(fx.store, Config(), fx.league_id, fx.as_of)
+    managers = {t["team_id"]: t["manager"] for t in d2["teams"]}
+    assert managers[teams[0]] == "Ada"
+    assert managers[teams[1]] == "Ben"
+    assert all(v is None for k, v in managers.items() if k not in (teams[0], teams[1]))

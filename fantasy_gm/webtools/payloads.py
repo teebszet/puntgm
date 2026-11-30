@@ -259,7 +259,8 @@ def _live_week_projections(store, config: Config, league_id: str, as_of: str,
 
 def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str, *,
                               week: int | None = None,
-                              projector: Projector | None = None) -> dict:
+                              projector: Projector | None = None,
+                              me_team: str | None = None) -> dict:
     """The scoreboard tab: every team against every team for one matchup week.
 
     Tim's 2026-11-27 correction of the first cut (which showed only the six real
@@ -312,6 +313,16 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
     if not order:
         raise ValueError("no priced teams for this week")
 
+    # The per-team tables (Tim's 2026-11-30 spec): the signed-in team's table first,
+    # then the league in id order — every team's actual per-cat numbers, so the page
+    # renders 12 tables without recomputing pair records client-side.
+    me = store.resolve_team_id(league_id, me_team) if me_team else None
+    if me is not None and me not in order:
+        me = None
+    table_order = ([me] if me else []) + [t for t in order if t != me]
+    totals = {t: {c: _round_cat(c, per_team[t][c][0]) for c in cats}
+              for t in order}
+
     pairs = []
     for i, a in enumerate(order):
         for b in order[i + 1:]:
@@ -346,7 +357,9 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
             pairs.append({"a": a, "b": b, "record": record,
                           "real": _pairkey(a, b) in real_pairs, "cats": rows})
 
-    teams = [{"team_id": t, "name": names[t]} for t in order]
+    managers = store.team_managers(league_id)
+    teams = [{"team_id": t, "name": names[t], "manager": managers.get(t)}
+             for t in order]
     if source == "projected":
         for t in teams:
             t["games_remaining"] = games_remaining(store, league_id, t["team_id"], as_of)
@@ -355,4 +368,6 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
         "week": sel["week"], "start": sel["start"], "end": sel["end"],
         "status": "live" if sel["week"] == live_week else "completed",
         "source": source, "weeks": weeks, "cats": cats, "teams": teams, "pairs": pairs,
+        "me": me, "table_order": table_order, "totals": totals,
+        "directions": {c: CATEGORY_DIRECTION[c] for c in cats},
     }

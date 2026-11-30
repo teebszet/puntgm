@@ -114,6 +114,15 @@ def test_schedule_grid_and_scoreboard_serve(snapshot):
     assert client.get("/api/tools/scoreboard?week=99").json()["error"]
 
 
+def test_scoreboard_serves_the_signed_in_team(snapshot, monkeypatch):
+    client, _league, _path = snapshot
+    monkeypatch.setenv("TOOLS_TEAM_ID", "T01")
+    client.cookies.set(api.SESSION_COOKIE, api.make_session("test-secret", "GUID-TIM"))
+    body = client.get("/api/tools/scoreboard").json()
+    assert body["me"] == "T01", "TOOLS_TEAM_ID pins the signed-in team's ordering"
+    assert body["table_order"][0] == "T01"
+
+
 def test_wire_lines_serves_the_payload(snapshot):
     client, _league, _path = snapshot
     client.cookies.set(api.SESSION_COOKIE, api.make_session("test-secret", "GUID-TIM"))

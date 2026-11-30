@@ -402,7 +402,8 @@ def tool_scoreboard(request: Request, week: str = "") -> JSONResponse:
             return {"error": f"week must be an integer, got {week!r}"}
         try:
             return scoreboard_matrix_payload(store, Config(), settings.league_id,
-                                             snapshot_as_of(store), week=wk)
+                                             snapshot_as_of(store), week=wk,
+                                             me_team=settings.team_id)
         except ValueError as exc:
             return {"error": str(exc)}
 
