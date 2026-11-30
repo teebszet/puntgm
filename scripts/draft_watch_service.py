@@ -136,6 +136,8 @@ def yahoo_matchup_calendar_refresh(
     if team is None:
         return [f"yahoo matchup calendar: no teams in store for {league_key}"], False
     team_id = str(team["team_id"])
+    if team_id.startswith(f"{league_key}."):
+        team_id = team_id[len(league_key) + 1:]
 
     def _fetch(token: str) -> dict[int, tuple[str, str]]:
         return fetch_team_matchup_calendar(
