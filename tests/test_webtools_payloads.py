@@ -76,3 +76,110 @@ def test_teams_payload_lists_every_team(fx):
 
 def _round_like(cat: str, value: float) -> float:
     return round(value, 3 if cat in ("fg_pct", "ft_pct") else 1)
+
+
+def test_games_remaining_yahoo_basis():
+    """Basis verified live 2026-11-30 against Yahoo's own ``team_remaining_games``
+    counter (Tim's team read exactly 54): every rostered player OUTSIDE the IL counts
+    his NBA team's unscored-or-future games across Yahoo's matchup span — bench
+    counts, IL never does, a player currently OUT prices zero, and games after the
+    period end (or before as_of) stay out. Yahoo re-spans weeks around NBA-Cup breaks
+    (week 7 stretched to a 14-day Nov 30..Dec 13), so the window follows the stored
+    period, not a fixed week."""
+    from datetime import date
+
+    from fantasy_gm.data.store import Store
+    from fantasy_gm.models import Availability, ForwardRoster, Matchup
+
+    s = Store(":memory:")
+    league = "yahoo-478.l.25733"
+    for tid in ("8", "9"):
+        s.add_team(league, tid, f"Team {tid}")
+    s.add_matchup(Matchup(league, 7, "2026-11-30", "2026-12-13", f"{league}.t.8", f"{league}.t.9"))
+    season = "2026-27"
+    # team -> player: P1 starter, P2 bench (counts!), P3 IL (never counts), P4 OUT starter (zero)
+    s.add_forward_roster([
+        ForwardRoster("P1", season, "ATL", 1, "2026-11-01"),
+        ForwardRoster("P2", season, "MEM", 1, "2026-11-01"),
+        ForwardRoster("P3", season, "LAL", 1, "2026-11-01"),
+        ForwardRoster("P4", season, "OKC", 1, "2026-11-01"),
+    ])
+    s.upsert_lineups(league, [
+        (f"{league}.t.8", "P1", "PG"),
+        (f"{league}.t.8", "P2", "BN"),
+        (f"{league}.t.8", "P3", "IL"),
+        (f"{league}.t.8", "P4", "Util"),
+    ], known_from="2026-11-30")
+    s.add_availability([Availability("P4", "OUT", "2026-11-28", "yahoo", 1.0)])
+
+    as_of = "2026-12-05"
+
+    def game(gid, day, home, away, scored=False):
+        s.conn.execute(
+            """INSERT INTO games(game_id, season, game_date, home_team, away_team,
+                                 home_pts, away_pts) VALUES (?,?,?,?,?,?,?)""",
+            (gid, season, day, home, away,
+             "110" if scored else None, "100" if scored else None))
+        s.conn.commit()
+
+    # ATL: a scored game BEFORE as_of, an unscored one ON as_of, two after -> 3 remain
+    game("g1", "2026-12-04", "ATL", "PHI", scored=True)
+    game("g2", "2026-12-05", "ATL", "ORL")
+    game("g3", "2026-12-08", "ATL", "DET")
+    game("g4", "2026-12-10", "DET", "ATL")
+    # MEM: two in the window, one after period_end (12-20 stays out)
+    game("g5", "2026-12-06", "MEM", "POR")
+    game("g6", "2026-12-11", "POR", "MEM")
+    game("g7", "2026-12-20", "MEM", "POR")
+    # LAL (the IL player's team): three in the window -> all excluded by the IL slot
+    game("g8", "2026-12-06", "LAL", "BOS")
+    game("g9", "2026-12-08", "LAL", "DEN")
+    game("g10", "2026-12-11", "LAL", "PHX")
+
+    full = f"{league}.t.8"
+    assert games_remaining(s, league, full, as_of) == 5  # 3 ATL + 2 MEM; IL and OUT priced out
+
+
+def test_games_remaining_prices_covering_read_not_fold():
+    """The roster prices off the covering dated read, never the per-player fold: a
+    player dropped weeks ago keeps his last rows in the fold forever and would price
+    his new team's games into his old fantasy team (live 2026-11-30: the fold read 31
+    players for a 15-man roster and priced 131 games remaining)."""
+    from fantasy_gm.data.store import Store
+    from fantasy_gm.models import ForwardRoster, Matchup
+
+    s = Store(":memory:")
+    league = "yahoo-478.l.25733"
+    for tid in ("8", "9"):
+        s.add_team(league, tid, f"Team {tid}")
+    s.add_matchup(Matchup(league, 7, "2026-11-30", "2026-12-13", f"{league}.t.8", f"{league}.t.9"))
+    season = "2026-27"
+    s.add_forward_roster([
+        ForwardRoster("P1", season, "ATL", 1, "2026-11-01"),
+        ForwardRoster("P2", season, "MEM", 1, "2026-11-01"),
+        # Dropped from t.8 back in October, now on t.9's roster.
+        ForwardRoster("POLD", season, "LAL", 1, "2026-11-01"),
+    ])
+    s.upsert_lineups(league, [(f"{league}.t.8", "P1", "PG"),
+                              (f"{league}.t.8", "P2", "BN"),
+                              (f"{league}.t.8", "POLD", "Util")],
+                     known_from="2026-11-01")
+    # Today's covering read: POLD is gone (a fold would keep him at Util forever).
+    s.upsert_lineups(league, [(f"{league}.t.8", "P1", "PG"),
+                              (f"{league}.t.8", "P2", "BN")],
+                     known_from="2026-11-30")
+    s.upsert_lineups(league, [(f"{league}.t.9", "POLD", "Util")],
+                     known_from="2026-11-30")
+    s.conn.executemany(
+        """INSERT INTO games(game_id, season, game_date, home_team, away_team)
+           VALUES (?,?,?,?,?)""",
+        [("g1", season, "2026-12-01", "ATL", "PHI"),
+         ("g2", season, "2026-12-02", "ATL", "DET"),
+         ("g3", season, "2026-12-06", "MEM", "POR"),
+         ("g4", season, "2026-12-06", "LAL", "BOS"),
+         ("g5", season, "2026-12-08", "LAL", "DEN")])
+    s.conn.commit()
+    # Covering read: P1 (2 ATL games) + P2 (1 MEM game) = 3. The fold would add POLD's
+    # 2 LAL games to t.8 (and none to t.9, where the fold never saw him) -> 5.
+    assert games_remaining(s, league, f"{league}.t.8", "2026-11-30") == 3
+    assert games_remaining(s, league, f"{league}.t.9", "2026-11-30") == 2

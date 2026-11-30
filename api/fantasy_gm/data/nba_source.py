@@ -173,11 +173,13 @@ ESPN_TEAM_SCHEDULE_URL = (
     "/{team}/schedule"
 )
 
-# Days past ``today`` the scoreboard payload still carries a *complete* slate. Beyond
-# it ESPN serves a shrinking marquee subset (found live 2026-11-25: Dec 4 carried 2
-# games, Dec 8 one, whole days missing) — trusting it priced weeks on phantom
-# schedules. Past this horizon the schedule comes from the per-team season endpoints,
-# which serve the full 80-game slate for every team.
+# Days past ``today`` the scoreboard payload stays the *primary* source (it is also
+# the only one that carries scores). But it degrades well INSIDE this horizon too —
+# live 2026-11-30, with Dec 4-5 four days out, ESPN's scoreboards served two NBA-Cup
+# placeholders (TBD vs TBD) for Dec 4-5 and no events at all for Dec 6, while the
+# per-team season slates carried every real game — so refresh_schedule merges the
+# per-team slates across the WHOLE window, not only past this horizon. The per-team
+# endpoints serve the full 80-game slate for every team.
 SCOREBOARD_HORIZON_DAYS = 7
 
 # ESPN's own abbreviations — the URL slugs its team-schedule endpoint takes
@@ -216,6 +218,17 @@ def _espn_all_scored(raw: dict) -> bool:
         if not status.get("completed"):
             return False
     return True
+
+
+def _espn_is_placeholder(game: Game) -> bool:
+    """True when an ESPN event carries no usable teams (a knockout-round placeholder).
+
+    ESPN's scoreboard serves not-yet-determined NBA-Cup games as TBD vs TBD — live
+    2026-11-30: Dec 4-5 carried exactly that. Such a row prices no team's games and
+    only pollutes the slate, so the schedule merge keeps a real-team row for the same
+    game id and drops the placeholder if no real-team row ever arrives (the game
+    joins with real teams once ESPN assigns them)."""
+    return not game.home_team or not game.away_team or "TBD" in (game.home_team, game.away_team)
 
 
 def _espn_event_game(event: dict, season: str) -> Game | None:
@@ -308,18 +321,21 @@ def refresh_schedule(
     store: Store, cache: RawCache, season: str, today: str, window_days: int = 21
 ) -> tuple[int, int, str]:
     """One schedule-refresh pass: scoreboards for the near window, per-team season
-    schedules for the rest of [today, today+window_days].
+    schedules merged across the whole of [today, today+window_days].
 
-    The scoreboard payload carries a complete slate only ~a week out (SCOREBOARD_
-    HORIZON_DAYS); past that it degrades to a marquee subset, so days beyond the
-    horizon come from ESPN's per-team season endpoints (full 80-game slate each),
-    merged by date. Past/today payloads bypass the disk cache (scores keep
-    arriving); strictly-future dates are cached (the schedule there is fixed).
-    Existing ``esp-*`` rows inside the window are replaced wholesale so a
-    reschedule is corrected, not duplicated. Returns ``(games in window, changed,
-    window end)`` where ``changed`` says whether the stored window rows actually
-    differ from before — the watcher rebuilds only on change. A provenance row is
-    written on any change.
+    The scoreboard payload is the primary source (it also carries scores), but it
+    degrades without warning inside its completeness horizon (live 2026-11-30: Dec 4-5
+    served two NBA-Cup TBD placeholders, Dec 6 served nothing, while the per-team
+    season slates carried every real game) — so the per-team slates merge across the
+    WHOLE window: scoreboard rows win for game ids they carry with real teams,
+    per-team rows fill every date the scoreboard missed, and a real-team row always
+    beats a TBD placeholder for the same game id. Residual placeholders are dropped.
+    Past/today payloads bypass the disk cache (scores keep arriving); strictly-future
+    dates are cached (the schedule there is fixed). Existing ``esp-*`` rows inside the
+    window are replaced wholesale so a reschedule is corrected, not duplicated.
+    Returns ``(games in window, changed, window end)`` where ``changed`` says whether
+    the stored window rows actually differ from before — the watcher rebuilds only on
+    change. A provenance row is written on any change.
     """
     import time as _time
     from datetime import date, timedelta
@@ -329,14 +345,13 @@ def refresh_schedule(
     start = date.fromisoformat(today)
     horizon = start + timedelta(days=SCOREBOARD_HORIZON_DAYS - 1)
     days = [(start + timedelta(days=i)) for i in range(window_days)]
-    games: list[Game] = []
+    scoreboard_games: list[Game] = []
     team_map: dict[str, list[Game]] | None = None
     for d in days:
         if d > horizon:
             # beyond the scoreboard's completeness horizon: the per-team slate
             if team_map is None:
                 team_map = fetch_team_schedule_map(cache, season, today)
-            games.extend(team_map.get(d.isoformat(), []))
             continue
         day = d.strftime("%Y%m%d")
         endpoint, params = "espn.scoreboard", {"dates": day}
@@ -350,13 +365,23 @@ def refresh_schedule(
             resp.raise_for_status()
             raw = resp.json()
             cache.set(endpoint, params, raw)
-        games.extend(parse_espn_scoreboard(raw, season))
-    # a far game can also sit in today's scoreboard cache from an earlier window:
-    # dedupe by game id, scoreboard rows win (they carry scores)
-    dedup: dict[str, Game] = {}
-    for game in games:
-        dedup.setdefault(game.game_id, game)
-    games = list(dedup.values())
+        scoreboard_games.extend(parse_espn_scoreboard(raw, season))
+    if team_map is None:
+        team_map = fetch_team_schedule_map(cache, season, today)
+    # Merge, keyed by game id: scoreboard rows win over per-team rows (they carry
+    # scores), a real-team per-team row beats a TBD scoreboard row (live 2026-11-30:
+    # ESPN's Dec 4-5 scoreboards were TBD vs TBD while the team slates carried the
+    # real Cup matchups), and whatever is still a placeholder is dropped — it prices
+    # no team's games and only pollutes the slate.
+    by_id: dict[str, Game] = {}
+    for g in scoreboard_games:
+        by_id.setdefault(g.game_id, g)
+    for d in days:
+        for g in team_map.get(d.isoformat(), []):
+            cur = by_id.get(g.game_id)
+            if cur is None or _espn_is_placeholder(cur):
+                by_id[g.game_id] = g
+    games = [g for g in by_id.values() if not _espn_is_placeholder(g)]
     window_end = (start + timedelta(days=window_days - 1)).isoformat()
 
     # Replace only the refreshable window: dates >= today. Already-played rows before
@@ -379,9 +404,9 @@ def refresh_schedule(
     if changed:
         store.record_provenance(
             f"games:season={season}",
-            f"ESPN schedule refresh: scoreboard {today}..{horizon.isoformat()}, "
-            "per-team season slates beyond; esp-* ids; ESPN abbrevs mapped via "
-            "nba_source.ESPN_ABBREV_TO_CODE",
+            f"ESPN schedule refresh: scoreboard primary + per-team season slates "
+            f"merged across {today}..{window_end}; esp-* ids; ESPN abbrevs mapped "
+            "via nba_source.ESPN_ABBREV_TO_CODE",
             _time.strftime("%Y-%m-%d"),
         )
     return in_window, changed, window_end

@@ -473,6 +473,56 @@ def fetch_league_lineups(
     return parse_lineup_payload(payload)
 
 
+def fetch_team_matchup_calendar(
+    league_key: str, team_id: str, access_token: str,
+    save_path: str | Path | None = None,
+) -> dict[int, tuple[str, str]]:
+    """Live fetch of the league's matchup calendar from one team's match-ups resource.
+
+    ``team/{key}/matchups`` lists every matchup week with Yahoo's own ``week_start``
+    and ``week_end`` — the calendar of record. It is league-wide (every team shares a
+    period's span), so one call per day covers the whole league, and it catches weeks
+    Yahoo re-spans around schedule oddities: live 2026-11-30 the NBA-Cup quarterfinal
+    break stretched week 7 from Nov 30..Dec 6 to Nov 30..Dec 13 while the store still
+    served the 7-day form. Returns ``{week: (week_start, week_end)}``; the raw payload
+    is written to ``save_path`` when given so any stored span is auditable offline.
+    """
+    import requests
+
+    url = f"https://fantasysports.yahooapis.com/fantasy/v2/team/{league_key}.{team_id}/matchups"
+    resp = requests.get(url, params={"format": "json"},
+                        headers={"Authorization": f"Bearer {access_token}"}, timeout=30)
+    if resp.status_code == 401:
+        raise RuntimeError(
+            "401 from Yahoo — token expired. Refresh (refresh_token_from_files) or "
+            "re-run scripts/yahoo_authorize.py and retry."
+        )
+    resp.raise_for_status()
+    payload = resp.json()
+    if save_path is not None:
+        Path(save_path).write_text(json.dumps(payload, indent=1))
+    try:
+        matchups = payload["fantasy_content"]["team"][1]["matchups"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("matchups payload has no weeks — payload shape changed")
+    spans: dict[int, tuple[str, str]] = {}
+    for key, entry in matchups.items():
+        if not key.isdigit():
+            continue
+        m = entry["matchup"]
+        try:
+            week = int(m["week"])
+            start = m["week_start"]
+            end = m["week_end"]
+        except (KeyError, TypeError):
+            continue
+        if start and end:
+            spans[week] = (str(start), str(end))
+    if not spans:
+        raise RuntimeError("matchups payload carried no week spans")
+    return spans
+
+
 def _chunks(seq, n):
     for i in range(0, len(seq), n):
         yield seq[i:i + n]

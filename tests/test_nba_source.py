@@ -126,14 +126,18 @@ def test_parse_espn_scoreboard_skips_malformed_event():
     assert [(g.home_team, g.away_team) for g in games] == [("BOS", "NYK")]
 
 
-def test_refresh_schedule_replaces_window_and_reports_change(tmp_path):
+def test_refresh_schedule_replaces_window_and_reports_change(tmp_path, monkeypatch):
     from fantasy_gm.data.cache import RawCache
     from fantasy_gm.data.store import SCHEMA
 
     # Two-day window, cached payloads. Day 1 is the "today" slate and is COMPLETED
     # (status carries it — score presence is not the readiness signal, ESPN emits
     # score "0" pre-game), so it stays cached; day 2 is strictly future and always
-    # cached.
+    # cached. The per-team slate merge (which now covers the whole window) is
+    # stubbed empty: the scoreboard rows alone drive this test.
+    import fantasy_gm.data.nba_source as ns
+
+    monkeypatch.setattr(ns, "fetch_team_schedule_map", lambda cache, season, today: {})
     day1 = {"events": [{"id": "e1", "date": "2026-10-24T23:00Z",
                         "status": {"type": {"completed": True}},
                         "competitions": [{"competitors": [
@@ -279,6 +283,80 @@ def test_refresh_schedule_sources_far_days_from_team_slates(tmp_path, monkeypatc
     assert rows["esp-e1"]["game_date"] == "2026-10-30" and rows["esp-e1"]["home_pts"] == 108
     assert rows["esp-f1"]["game_date"] == "2026-11-06"
     assert rows["esp-f1"]["home_pts"] is None
+
+
+def test_refresh_schedule_team_slate_beats_tbd_placeholder(tmp_path, monkeypatch):
+    """The scoreboard payload degrades INSIDE the horizon too — live 2026-11-30 ESPN
+    served two NBA-Cup placeholders (TBD vs TBD) for Dec 4-5 and no events at all for
+    Dec 6 while the per-team slates carried every real game. A real-team per-team row
+    must replace a TBD scoreboard row for the same game id, fill a date the scoreboard
+    missed entirely, and residual placeholders must be dropped, not stored."""
+    import fantasy_gm.data.nba_source as ns
+    from fantasy_gm.data.cache import RawCache
+    from fantasy_gm.data.store import SCHEMA
+
+    def _event(eid, day, home, away, completed=False, home_score=None):
+        ev = {"id": eid, "date": f"{day}T23:00Z",
+              "status": {"type": {"completed": completed}},
+              "competitions": [{"competitors": [
+                  {"homeAway": "home", "team": {"abbreviation": home}},
+                  {"homeAway": "away", "team": {"abbreviation": away}}]}]}
+        if home_score is not None:
+            ev["competitions"][0]["competitors"][0]["score"] = str(home_score)
+        return ev
+
+    today = date(2026, 12, 3)
+    cache = RawCache(tmp_path / "cache")
+    # Today's slate: cached (empty = trivially all-scored, so no scoreboard GET fires).
+    cache.set("espn.scoreboard", {"dates": "20261203"}, {"events": []})
+    # Dec 4: scoreboard carries only the Cup placeholder; the team slate knows the real
+    # matchup for the SAME game id. Dec 5: scoreboard has nothing; team slate has a game.
+    cache.set("espn.scoreboard", {"dates": "20261204"},
+              {"events": [_event("900", "2026-12-04", "TBD", "TBD")]})
+    cache.set("espn.scoreboard", {"dates": "20261205"}, {"events": []})
+    for i in range(3, 7):  # remaining horizon days: cached empty
+        d = (today + timedelta(days=i)).strftime("%Y%m%d")
+        cache.set("espn.scoreboard", {"dates": d}, {"events": []})
+
+    team_slates = {
+        "2026-12-04": [ns.Game("esp-900", "2026-27", "2026-12-04", "ATL", "PHI", None, None)],
+        "2026-12-05": [ns.Game("esp-901", "2026-27", "2026-12-05", "DET", "BOS", None, None)],
+        "2026-12-06": [ns.Game("esp-902", "2026-27", "2026-12-06", "LAL", "GSW", None, None),
+                       ns.Game("esp-902", "2026-27", "2026-12-06", "GSW", "LAL", None, None)],
+    }
+    monkeypatch.setattr(ns, "fetch_team_schedule_map", lambda cache, season, today: team_slates)
+
+    class _Stub:
+        def __init__(self):
+            self.conn = sqlite3.connect(":memory:")
+            self.conn.row_factory = sqlite3.Row
+            self.conn.executescript(SCHEMA)
+            self.prov: list[str] = []
+
+        def upsert_games(self, games):
+            self.conn.executemany(
+                """INSERT INTO games(game_id, season, game_date, home_team, away_team,
+                                     home_pts, away_pts)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(game_id) DO UPDATE SET
+                     home_pts=excluded.home_pts, away_pts=excluded.away_pts""",
+                [(g.game_id, g.season, g.game_date, g.home_team, g.away_team,
+                  g.home_pts, g.away_pts) for g in games])
+            self.conn.commit()
+
+        def record_provenance(self, subject, note, recorded_at):
+            self.prov.append(note)
+
+    store = _Stub()
+    in_window, changed, end = refresh_schedule(
+        store, cache, "2026-27", today.isoformat(), window_days=4)
+    rows = {r["game_id"]: dict(r) for r in store.conn.execute("SELECT * FROM games")}
+    # real teams replaced the placeholder for the shared id; nothing TBD stored
+    assert rows["esp-900"]["home_team"] == "ATL" and rows["esp-900"]["away_team"] == "PHI"
+    assert rows["esp-901"]["home_team"] == "DET" and rows["esp-902"]["home_team"] == "LAL"
+    assert len(rows) == 3
+    assert all("TBD" not in (r["home_team"], r["away_team"]) for r in rows.values())
+    assert changed and end == "2026-12-06"
 
 
 def test_dual_wire_game_rows_dedupe():

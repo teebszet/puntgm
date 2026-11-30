@@ -27,6 +27,10 @@ _P75_Z = 0.6744897501960817
 # Rate categories live on a 0-1 scale: round rates to 3 decimals, counting cats to 1.
 _RATE_CATS = frozenset(PERCENTAGE_CATEGORIES)
 
+# Yahoo's games-remaining counter excludes only injury slots — bench players' team
+# games still count toward it (verified live 2026-11-30, counter basis above).
+_IL_SLOTS = frozenset({"IL", "IR"})
+
 
 def _round_cat(cat: str, value: float) -> float:
     return round(value, 3 if cat in _RATE_CATS else 1)
@@ -42,33 +46,43 @@ def team_names(store, league_id: str) -> dict[str, str]:
 
 
 def games_remaining(store, league_id: str, team_id: str, as_of: str) -> int | None:
-    """Yahoo-style games remaining for one team over its current matchup week.
+    """Yahoo-style games remaining for one team over its current matchup period.
 
-    Same settled rule as the digest (``scripts/daily_gm_run.py::games_remaining``,
-    verified live vs Yahoo 2026-10-26 and re-settled 2026-11-02): per remaining
-    date, the players slotted into starting slots that date whose NBA team plays
-    that date; bench, IL, and OUT never count. Returns ``None`` when the team has
-    no active matchup in the store.
+    Basis verified live against Yahoo's own ``team_remaining_games`` counter on
+    2026-11-30 (all 12 teams' counters fetched; Tim's team read exactly 54):
+    every rostered player outside the IL whose NBA team still plays in the
+    period — bench players count, IL never does, a player currently OUT prices
+    zero (Yahoo's counter nets current OUTs). The window is Yahoo's matchup
+    span, not a fixed 7-day week: Yahoo re-spans weeks around NBA-Cup breaks
+    (week 7 stretched to Nov 30..Dec 13), and the healed store calendar
+    (``yahoo_matchup_calendar_refresh``) carries that span, so the counter sums
+    each player's team's unscored-or-future games from ``max(period_start,
+    as_of)`` through ``period_end``.
+
+    Returns ``None`` when the team has no active matchup in the store.
     """
     matchup = store.matchup_for_team(league_id, team_id, as_of)
     if matchup is None:
         return None
-    counts = store.scheduled_active_games(league_id, team_id, as_of, matchup.period_end)
-    if counts is None:
-        # No per-date lineup coverage — fall back to the current-lineup starters,
-        # the digest's legacy rule, so the tool never silently shows zero.
-        from fantasy_gm.data.store import NON_ACCRUING_SLOTS
-
-        counts = {}
-        for pid, slot in store.lineup_asof(league_id, team_id, as_of).items():
-            if slot in NON_ACCRUING_SLOTS:
-                continue
-            nba_team = store.player_team(pid, as_of)
-            if nba_team:
-                rg = store.remaining_games_for_team(nba_team, as_of, matchup.period_end)
-                if rg:
-                    counts[pid] = rg
-    return sum(counts.values())
+    start = max(matchup.period_start, as_of)
+    # The covering dated read prices the roster directly — the settled rule since
+    # 2026-10-27: a per-player fold across reads resurrects every player who ever sat
+    # on the team (live 2026-11-30: the fold read 31 players for a 15-man roster and
+    # priced 131 games). lineup_asof is the legacy fold, kept only as the fallback.
+    lineup = store.lineup_covering(league_id, team_id, as_of)
+    if lineup is None:
+        lineup = store.lineup_asof(league_id, team_id, as_of)
+    total = 0
+    for pid, slot in lineup.items():
+        if slot in _IL_SLOTS:
+            continue
+        av = store.availability_asof(pid, as_of)
+        if av is not None and av.status == "OUT":
+            continue
+        nba_team = store.player_team(pid, as_of)
+        if nba_team:
+            total += store.remaining_games_for_team(nba_team, start, matchup.period_end)
+    return total
 
 
 def _cat_rows(proj: MatchupProjection) -> list[dict]:
