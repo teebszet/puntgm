@@ -119,3 +119,35 @@ the boards. Known drift (the transaction-ingest gap — roster moves fetched but
 never stored, so wire moves can mis-attribute by up to a day of games) is
 tracked in the fantasy-nba-gm channel; Yahoo's scoreboard API is the
 ground-truth check.
+
+## Verifying a tools-page change before shipping
+
+The pytest suite never executes the page's JavaScript, so a green suite proves
+nothing about the generated page — two bugs shipped that way (a dropped helper,
+then an undefined variable) before this gate existed. Any change to
+`scripts/build_tools.py` (or to payload code the page renders) runs this first.
+Setup once — jsdom is deliberately not a repo dependency:
+
+```
+mkdir -p /tmp/jsdom-smoke && cd /tmp/jsdom-smoke && npm init -y >/dev/null && npm i jsdom && cd -
+```
+
+Then, from the repo root:
+
+```
+python scripts/dump_scoreboard_payloads.py /tmp/jsdom-smoke/payloads.json
+python scripts/build_tools.py
+NODE_PATH=/tmp/jsdom-smoke/node_modules node scripts/smoke_tools_ui.cjs
+```
+
+For changes to the generated JavaScript itself, also run eslint's `no-undef`
+over the whole extracted script — it statically flags any dangling name (the
+`sbShort` / `real` class). Extract the `<script>` block from
+`site/dist/tools/index.html` into a `.js` file next to an eslint flat config
+whose `languageOptions.globals` carries the browser globals the page uses
+(document, window, fetch, console, URLSearchParams, location, history,
+setTimeout, requestAnimationFrame, navigator) and `rules: { "no-undef":
+"error" }`, then `npx eslint@9 -c <config> page.js`. Trust a zero only with a
+positive control: revert the fix in a copy and confirm the sweep reproduces
+the error on those bytes.
+

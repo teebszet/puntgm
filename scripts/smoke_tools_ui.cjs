@@ -1,0 +1,108 @@
+/* Render the real /tools page in jsdom against real payloads and fail on any
+ * page error or spec violation. The gate for ANY change to the generated tools
+ * page (scripts/build_tools.py) — the suite does not execute the page's JS, so
+ * a green pytest proves nothing about it (sbShort, then `real`, both shipped
+ * that way before this existed).
+ *
+ * One-time setup (jsdom is not a repo dependency):
+ *   mkdir -p /tmp/jsdom-smoke && cd /tmp/jsdom-smoke && npm init -y >/dev/null && npm i jsdom
+ *
+ * Run (from the repo root):
+ *   python scripts/dump_scoreboard_payloads.py /tmp/jsdom-smoke/payloads.json
+ *   python scripts/build_tools.py
+ *   NODE_PATH=/tmp/jsdom-smoke/node_modules node scripts/smoke_tools_ui.cjs
+ */
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { JSDOM, VirtualConsole } = require("jsdom");
+
+const ROOT = path.resolve(__dirname, "..");
+const html = readFileSync(path.join(ROOT, "site/dist/tools/index.html"), "utf8");
+const payloads = JSON.parse(readFileSync("/tmp/jsdom-smoke/payloads.json", "utf8"));
+
+const errors = [];
+const vc = new VirtualConsole();
+vc.on("jsdomError", (e) => errors.push("jsdomError: " + e.message));
+vc.on("error", (...a) => errors.push("console.error: " + a.join(" ")));
+
+const dom = new JSDOM(html, {
+  url: "https://www.puntgm.com/tools",
+  runScripts: "dangerously",
+  pretendToBeVisual: true,
+  virtualConsole: vc,
+  beforeParse(window) {
+    window.fetch = (p) => {
+      const u = String(p);
+      if (u.startsWith("/api/auth/me"))
+        return Promise.resolve(new Response(JSON.stringify({ signed_in: false }), { status: 200 }));
+      if (u.startsWith("/api/tools/scoreboard")) {
+        const m = u.match(/week=(\d+)/);
+        const body = payloads[m ? m[1] : "live"];
+        const status = body ? 200 : 400;
+        return Promise.resolve(new Response(JSON.stringify(body || { error: "no such week" }), { status }));
+      }
+      return Promise.resolve(new Response("{}", { status: 401 }));
+    };
+  },
+});
+const { window } = dom;
+window.addEventListener("error", (e) => errors.push("window error: " + e.message));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, label, timeout = 8000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    try { if (fn()) return; } catch { /* keep polling */ }
+    await sleep(100);
+  }
+  throw new Error("timeout waiting for " + label);
+}
+const $$ = (sel) => [...window.document.querySelectorAll(sel)];
+const cards = () => $$("#scoreboard .card");
+function assert(cond, msg) { if (!cond) throw new Error("ASSERT: " + msg); }
+function checkTables(label) {
+  for (const card of cards()) {
+    assert(card.querySelectorAll("tbody tr").length === 12, `${label}: 12 rows per table`);
+    assert(card.querySelectorAll("tr.sbowner").length === 1, `${label}: one owner row`);
+    const reals = card.querySelectorAll("tr.sbreal");
+    assert(reals.length === 1, `${label}: one real-matchup row (got ${reals.length})`);
+    assert(reals[0].textContent.includes("◆"), `${label}: real row carries ◆`);
+    assert(card.querySelectorAll("thead th").length === 11, `${label}: Team|Manager|9cats`);
+  }
+}
+
+(async () => {
+  await waitFor(() => window.document.querySelector('button[data-tab="scoreboard"]'), "tabs rendered");
+  window.document.querySelector('button[data-tab="scoreboard"]').click();
+
+  await waitFor(() => cards().length === 12, "week-view tables");
+  checkTables("week view");
+  assert(cards()[0].textContent.includes("your team"), "my table first");
+  assert(cards()[0].textContent.includes("projected"), "live week projected chip");
+  console.log("PASS week view");
+
+  const other = payloads.live.teams.find((t) => !t.team_id.endsWith(".t.8"));
+  const sbteam = window.document.getElementById("sbteam");
+  sbteam.value = other.team_id;
+  sbteam.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await waitFor(() => cards().length === payloads.live.weeks.length, "team-view tables");
+  checkTables("team view");
+  for (const card of cards())
+    assert(card.textContent.includes(other.name), "team view perspective");
+  console.log(`PASS team view (${cards().length} weekly tables for ${other.name})`);
+
+  const sbweek = window.document.getElementById("sbweek");
+  sbweek.value = "5";
+  sbweek.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await waitFor(() => cards().length === 12, "week-5 tables");
+  checkTables("week 5");
+  assert(cards().every((c) => c.textContent.includes("Yahoo actuals")), "week 5 actuals chip");
+  console.log("PASS week-5 view");
+
+  if (errors.length) {
+    console.log("PAGE ERRORS:", errors);
+    process.exit(1);
+  }
+  console.log("SMOKE OK: zero page errors across all three renders");
+  process.exit(0);
+})().catch((e) => { console.error("SMOKE FAILED:", e.message); process.exit(1); });
