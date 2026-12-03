@@ -292,6 +292,8 @@ async function sbFetch(week) {
   return SB.cache[key];
 }
 
+function sbShort(s) { return s.length > 18 ? s.slice(0, 17) + '…' : s; }
+
 function sbPair(d, x, y) {
   return d.pairs.find(p => (p.a === x && p.b === y) || (p.b === x && p.a === y)) || null;
 }
