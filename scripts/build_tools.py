@@ -340,6 +340,7 @@ function sbTable(d, ownerId, heading) {
     const t = meta[y];
     if (!t) return '';
     const own = y === ownerId;
+    const real = y === realOpp;
     const cells = d.cats.map(c => {
       const v = (d.totals[y] || {})[c];
       if (own) return `<td title="own totals"><b>${dash(v)}</b></td>`;

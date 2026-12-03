@@ -18,6 +18,7 @@ from fantasy_gm.webtools import (
     scoreboard_payload,
     team_names,
 )
+from fantasy_gm.webtools.payloads import _pairkey
 
 CATS = list(Config().categories)
 
@@ -48,6 +49,7 @@ def test_completed_week_prefers_yahoo_actuals(fx):
                                   week=period["week"])
     assert d["source"] == "yahoo"
     assert d["status"] == "completed"
+    real = set(fx.store.matchup_pairs_for_period(fx.league_id, period["week"]))
     n = len(d["teams"])
     assert len(d["pairs"]) == n * (n - 1) // 2
     dirn = lambda c: -1 if c == "tov" else 1
@@ -61,7 +63,11 @@ def test_completed_week_prefers_yahoo_actuals(fx):
             assert r["a"] == pytest.approx(a_stats[r["category"]], abs=0.06)
             assert r["b"] == pytest.approx(b_stats[r["category"]], abs=0.06)
             assert "win_prob" not in r, "completed weeks are deterministic"
-        assert p["real"] is False
+        assert p["real"] == (_pairkey(p["a"], p["b"]) in real)
+    flagged = [p for p in d["pairs"] if p["real"]]
+    assert len(flagged) == n // 2, "every real matchup pair is flagged exactly once"
+    owners = [t for p in flagged for t in (p["a"], p["b"])]
+    assert len(set(owners)) == n, "each team appears in exactly one real pair"
 
 
 def test_completed_week_falls_back_to_banked_tally(fx):

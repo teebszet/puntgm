@@ -1062,6 +1062,15 @@ class Store:
         return Matchup(row["league_id"], row["period_index"], row["period_start"],
                        row["period_end"], row["team_a"], row["team_b"])
 
+    def matchup_pairs_for_period(self, league_id: str,
+                                 period_index: int) -> list[tuple[str, str]]:
+        rows = self.conn.execute(
+            """SELECT team_a, team_b FROM matchups
+               WHERE league_id = ? AND period_index = ?""",
+            (league_id, period_index),
+        ).fetchall()
+        return [(r["team_a"], r["team_b"]) for r in rows]
+
     def fantasy_points(self, stats: dict[str, float]) -> float:
         return _fantasy_points(stats)
 

@@ -321,6 +321,8 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
         actuals = store.matchup_team_stats_for_period(league_id, week)
         per_team = _completed_week_totals(store, config, league_id, sel, names, actuals)
         source = "yahoo" if len(actuals) >= len(names) else "store"
+        real_pairs = {_pairkey(a, b) for a, b in
+                      store.matchup_pairs_for_period(league_id, week)}
     # A team with no live matchup carries no projection — the matrix renders priced
     # teams only (the completed-week path prices everyone from the box scores).
     order = [t for t in order if t in per_team]
