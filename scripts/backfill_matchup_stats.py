@@ -1,17 +1,19 @@
 """Backfill Yahoo's official weekly team totals into the store.
 
 The league scoreboard endpoint's ``team_stats`` are the platform-scored ground
-truth for a completed matchup week. Our player-log banked tallies drift from them
-when a wire move posts after the morning lineup read (known 2026-11-23 class:
-week 5 read 4-5 for Tim's team while Yahoo scored it 2-7), so the all-pairs
-scoreboard matrix prefers these actuals for completed weeks and uses the store
-tally only as a labelled fallback.
+truth for a matchup week — for the live week they are the running totals, so the
+scoreboard serves actuals there too, never a projection (Tim, 2026-12-04). Our
+player-log banked tallies drift from them when a wire move posts after the
+morning lineup read (known 2026-11-23 class: week 5 read 4-5 for Tim's team
+while Yahoo scored it 2-7), so the all-pairs scoreboard matrix prefers these
+actuals for every week and uses the store tally only as a labelled fallback.
 
-Idempotent: every completed week is re-fetched and upserted (INSERT OR REPLACE),
-so re-running after a correction on Yahoo's side converges. Only weeks with
-``period_end < today`` are fetched — the live week keeps moving. Fails loud: a
-week whose teams are missing any scoring category aborts the run rather than
-storing a partial board of record.
+Idempotent: every week that has started is re-fetched and upserted (INSERT OR
+REPLACE), so re-running converges — the live week's totals advance each daily
+run as games play out, then freeze once the week completes. Only weeks with
+``period_start <= today`` are fetched (future weeks don't exist yet). Fails
+loud: a week whose teams are missing any scoring category aborts the run rather
+than storing a partial board of record.
 
 Run (daily, right before the snapshot commit — see puntgm_daily_snapshot.sh):
 
@@ -116,9 +118,9 @@ def main() -> int:
     today = args.today
 
     store = Store(args.store)
-    periods = [p for p in store.matchup_periods(args.league) if p["end"] < today]
+    periods = [p for p in store.matchup_periods(args.league) if p["start"] <= today]
     if not periods:
-        print(f"no completed weeks before {today}; nothing to backfill")
+        print(f"no started weeks as of {today}; nothing to backfill")
         return 0
 
     token = token_path.read_text().strip()

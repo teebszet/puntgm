@@ -15,10 +15,8 @@ first-class so a coin-flip category reads like a coin flip.
 
 from __future__ import annotations
 
-import math
-
 from fantasy_gm.config import CATEGORY_DIRECTION, PERCENTAGE_CATEGORIES, Config
-from fantasy_gm.engine.projection import Projector, _label, _phi
+from fantasy_gm.engine.projection import Projector
 from fantasy_gm.models import MatchupProjection
 
 # 25th/75th percentile of a normal distribution sits at ±0.6745σ.
@@ -211,7 +209,7 @@ def _pairkey(a: str, b: str) -> tuple[str, str]:
 def _completed_week_totals(store, config: Config, league_id: str, period: dict,
                            names: dict[str, str], actuals: dict[str, dict],
                            ) -> dict[str, dict[str, float]]:
-    """team_id -> {cat: comparable value} for a completed week.
+    """team_id -> {cat: comparable value} for one matchup week, completed or live.
 
     Yahoo's own weekly totals when backfilled (exact — no attribution involved);
     otherwise the store's banked tally over the week's date range, rate cats
@@ -244,36 +242,8 @@ def _completed_week_totals(store, config: Config, league_id: str, period: dict,
     return out
 
 
-def _live_week_projections(store, config: Config, league_id: str, as_of: str,
-                           names: dict[str, str],
-                           projector: Projector | None) -> tuple[dict, set]:
-    """team_id -> {cat: (projected end-of-week total, σ)} for the live week, plus the
-    set of real matchup pairs. One engine pass per real matchup (six in a 12-team
-    league) — a team's projection is opponent-independent, so both sides feed the
-    all-pairs matrix. Totals are UNROUNDED (``Projector.project_side``): the pair
-    win probability below must run on the same numbers ``_assemble`` runs on, or a
-    sharp category's cell drifts from the Matchup tab's own figure."""
-    proj = projector or Projector(config=config)
-    state = store.league_state_asof(league_id, as_of)
-    out: dict[str, dict[str, tuple[float, float]]] = {}
-    real: set[tuple[str, str]] = set()
-    for tid in sorted(names, key=_team_sort):
-        if tid in out:
-            continue
-        m = store.matchup_for_team(league_id, tid, as_of)
-        if m is None:
-            continue
-        real.add(_pairkey(m.team_a, m.team_b))
-        for team in (m.team_a, m.team_b):
-            if team not in out:
-                out[team] = proj.project_side(store, league_id, team, as_of,
-                                              state, m)[0]
-    return out, real
-
-
 def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str, *,
                               week: int | None = None,
-                              projector: Projector | None = None,
                               me_team: str | None = None) -> dict:
     """The scoreboard tab: every team against every team for one matchup week.
 
@@ -281,13 +251,13 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
     matchups): a full round-robin matrix — each cell the 9-cat record between two
     teams — with a selector over historical weeks including the live one.
 
-    Completed weeks read Yahoo's own weekly team totals where they have been
-    backfilled into ``matchup_team_stats`` (exact, no roster attribution involved)
-    and fall back to the store's banked tally otherwise — the source is stated so a
-    fallback week is never mistaken for ground truth. The live week projects every
-    team with the same ``Projector`` numbers the Matchup tab shows: a real matchup's
-    cell stays number-identical to that tab, and any other pair is priced with the
-    engine's own Φ((a−b)/√(σa²+σb²)) per-category win probability.
+    Every week serves actuals — the live one included (Tim, 2026-12-04: the current
+    week is not a projection). Yahoo's own weekly team totals are the board of
+    record where they have been backfilled into ``matchup_team_stats`` (exact, no
+    roster attribution involved; for the live week those are the running totals,
+    re-fetched by every daily snapshot), and the store's banked tally over the
+    week's window is the labelled fallback — the source is stated so a fallback
+    week is never mistaken for ground truth.
 
     Raises ``ValueError`` for a week that is neither stored nor live-or-earlier.
     """
@@ -312,17 +282,15 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
               "status": "live" if p["week"] == live_week else "completed"}
              for p in periods if p["week"] <= live_week]
 
-    real_pairs: set[tuple[str, str]] = set()
-    if week == live_week:
-        per_team, real_pairs = _live_week_projections(
-            store, config, league_id, as_of, names, projector)
-        source = "projected"
-    else:
-        actuals = store.matchup_team_stats_for_period(league_id, week)
-        per_team = _completed_week_totals(store, config, league_id, sel, names, actuals)
-        source = "yahoo" if len(actuals) >= len(names) else "store"
-        real_pairs = {_pairkey(a, b) for a, b in
-                      store.matchup_pairs_for_period(league_id, week)}
+    # Actuals for every week, the live one included (Tim, 2026-12-04): Yahoo's own
+    # weekly totals once the backfill lands — for the live week those are the
+    # running totals, refreshed by each daily snapshot — and the store's banked
+    # tally over the week's window as the labelled fallback.
+    actuals = store.matchup_team_stats_for_period(league_id, week)
+    per_team = _completed_week_totals(store, config, league_id, sel, names, actuals)
+    source = "yahoo" if len(actuals) >= len(names) else "store"
+    real_pairs = {_pairkey(a, b) for a, b in
+                  store.matchup_pairs_for_period(league_id, week)}
     # A team with no live matchup carries no projection — the matrix renders priced
     # teams only (the completed-week path prices everyone from the box scores).
     order = [t for t in order if t in per_team]
@@ -345,23 +313,13 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
             a_wins = b_wins = ties = 0
             rows = []
             for c in cats:
-                at, asd = per_team[a][c]
-                bt, bsd = per_team[b][c]
+                at = per_team[a][c][0]
+                bt = per_team[b][c][0]
                 direction = CATEGORY_DIRECTION[c]
                 row: dict = {"category": c, "a": _round_cat(c, at), "b": _round_cat(c, bt)}
-                if source == "projected":
-                    combined = math.hypot(asd, bsd)
-                    diff = direction * (at - bt)
-                    wp = (1.0 if diff > 0 else 0.5 if diff == 0 else 0.0) if combined == 0.0 \
-                        else _phi(diff / combined)
-                    row.update({"a_std": _round_cat(c, asd), "b_std": _round_cat(c, bsd),
-                                "win_prob": round(wp, 2), "label": _label(wp)})
-                    a_won, b_won = wp > 0.5, wp < 0.5
-                else:
-                    margin = direction * (at - bt)
-                    # Completed weeks decide at any nonzero margin — a 0.003 fg% edge
-                    # is a win (the win-prob branch above is the one that uses 0.5).
-                    a_won, b_won = margin > 0, margin < 0
+                margin = direction * (at - bt)
+                # Any nonzero margin decides — a 0.003 fg% edge is a win.
+                a_won, b_won = margin > 0, margin < 0
                 if a_won:
                     a_wins += 1
                 elif b_won:
@@ -376,9 +334,6 @@ def scoreboard_matrix_payload(store, config: Config, league_id: str, as_of: str,
     managers = store.team_managers(league_id)
     teams = [{"team_id": t, "name": names[t], "manager": managers.get(t)}
              for t in order]
-    if source == "projected":
-        for t in teams:
-            t["games_remaining"] = games_remaining(store, league_id, t["team_id"], as_of)
     return {
         "as_of": as_of, "league_id": league_id,
         "week": sel["week"], "start": sel["start"], "end": sel["end"],

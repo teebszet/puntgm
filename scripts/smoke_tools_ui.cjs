@@ -78,8 +78,39 @@ function checkTables(label) {
   await waitFor(() => cards().length === 12, "week-view tables");
   checkTables("week view");
   assert(cards()[0].textContent.includes("your team"), "my table first");
-  assert(cards()[0].textContent.includes("projected"), "live week projected chip");
+  assert(cards()[0].textContent.includes("Yahoo actuals"), "live week Yahoo-actuals chip");
+  assert(cards()[0].textContent.includes("week in progress"), "live week marked in progress");
   console.log("PASS week view");
+
+  // Color rule (Tim, 2026-12-04): green = the TABLE OWNER winning that cat. Verify
+  // every opponent-row fill on my live-week card against the payload totals.
+  {
+    const d = payloads.live;
+    const dir = (c) => (d.directions && d.directions[c]) || 1;
+    const me = d.me;
+    const fill = { w: "rgb(29, 92, 56)", l: "rgb(110, 42, 48)", t: "rgb(49, 59, 71)" };
+    let ok = 0, checked = 0, greens = 0, reds = 0;
+    for (const tr of cards()[0].querySelectorAll("tbody tr")) {
+      const tid = tr.querySelector("td").getAttribute("title");
+      if (!tid || tid === me) continue;
+      const tds = tr.querySelectorAll("td");
+      d.cats.forEach((c, i) => {
+        const m = ((d.totals[me] || {})[c] - (d.totals[tid] || {})[c]) * dir(c);
+        const want = m > 0 ? fill.w : m < 0 ? fill.l : fill.t;
+        const got = tds[i + 2].style.background;
+        if (got && got !== "transparent") {
+          checked++;
+          if (got === want) ok++;
+          if (got === fill.w) greens++;
+          if (got === fill.l) reds++;
+        }
+      });
+    }
+    assert(checked > 0, "color check found filled cells");
+    assert(ok === checked, `fills follow owner-perspective (${ok}/${checked})`);
+    assert(greens > 0 && reds > 0, `both colors present (green ${greens}, red ${reds})`);
+    console.log(`PASS color rule (${checked} cells, green ${greens} / red ${reds})`);
+  }
 
   const other = payloads.live.teams.find((t) => !t.team_id.endsWith(".t.8"));
   const sbteam = window.document.getElementById("sbteam");

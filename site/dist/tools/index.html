@@ -265,9 +265,10 @@ async function loadSchedule() {
 /* ---- scoreboard (per-team weekly tables, Tim's 2026-11-30 spec) ------- */
 /* Two selects: week → 12 tables (one per team, mine first); team → one table
    per week, all from that team's perspective. Cells carry the actual per-cat
-   numbers (Yahoo actuals on completed weeks, projected end-of-week totals on
-   the live one), filled by the row team's W/L/D in that cat vs the table
-   owner; the owner's real-matchup row is blue-bordered. */
+   numbers on every week (Yahoo actuals once backfilled — the live week's
+   running totals refresh daily), filled by the table owner's W/L/D in that
+   cat vs the row team: green = owner winning. The owner's real-matchup row
+   is blue-bordered. */
 const SB = { cache: {}, week: null, team: '' };
 
 async function sbFetch(week) {
@@ -284,34 +285,22 @@ function sbPair(d, x, y) {
   return d.pairs.find(p => (p.a === x && p.b === y) || (p.b === x && p.a === y)) || null;
 }
 
-// Win % from ofTeam's side of the pair for one cat — null on completed weeks.
-function sbWp(d, pair, cat, ofTeam) {
-  const r = pair.cats.find(x => x.category === cat);
-  if (!r || r.win_prob === undefined) return null;
-  const wp = Math.round(r.win_prob * 100);
-  return pair.a === ofTeam ? wp : 100 - wp;
-}
-
-// The row team's result vs the table owner in one cat: 'w' | 'l' | 't' | null.
+// The table owner's result vs the row team in one cat: 'w' | 'l' | 't' | null.
+// Green (sbFill.w) always means the OWNER is winning the category.
 function sbRes(d, ownerId, rowId, cat) {
   if (rowId === ownerId) return 't';
-  const pair = sbPair(d, ownerId, rowId);
   const v = (d.totals[rowId] || {})[cat], o = (d.totals[ownerId] || {})[cat];
-  if (d.status === 'live') {
-    const wp = pair ? sbWp(d, pair, cat, rowId) : null;
-    if (wp === null) return null;
-    return wp > 50 ? 'w' : wp < 50 ? 'l' : 't';
-  }
+  if (v === undefined || o === undefined) return null;
   const dir = (d.directions || {})[cat] || 1;
-  return (v - o) * dir > 0 ? 'w' : (v - o) * dir < 0 ? 'l' : 't';
+  return (o - v) * dir > 0 ? 'w' : (o - v) * dir < 0 ? 'l' : 't';
 }
 
 const sbFill = { w: '#1d5c38', l: '#6e2a30', t: '#313b47' };
 
 function sbSourceTag(d) {
-  if (d.status === 'live') return '<span class="chip live">projected</span>';
-  return d.source === 'yahoo' ? '<span class="chip safe">Yahoo actuals</span>'
-    : '<span class="chip q">store fallback — not Yahoo-scored</span>';
+  const live = d.status === 'live' ? ' — week in progress' : '';
+  return d.source === 'yahoo' ? `<span class="chip safe">Yahoo actuals${live}</span>`
+    : `<span class="chip q">${d.status === 'live' ? 'banked to date' : 'store fallback'} — not Yahoo-scored</span>`;
 }
 
 function sbTable(d, ownerId, heading) {
@@ -330,14 +319,8 @@ function sbTable(d, ownerId, heading) {
     const cells = d.cats.map(c => {
       const v = (d.totals[y] || {})[c];
       if (own) return `<td title="own totals"><b>${dash(v)}</b></td>`;
-      const pair = sbPair(d, ownerId, y);
-      const pr = pair ? pair.cats.find(x => x.category === c) : null;
-      const std = pr ? (pair.a === y ? pr.a_std : pr.b_std) : undefined;
-      const wp = pair ? sbWp(d, pair, c, y) : null;
       const res = sbRes(d, ownerId, y, c);
-      const tip = `${esc(t.name)} vs ${esc(om.name)}: ${esc(c)} ${dash(v)}` +
-        (std !== undefined ? ' ±' + std : '') +
-        (wp !== null ? ' · ' + wp + '% to win' : '');
+      const tip = `${esc(t.name)} vs ${esc(om.name)}: ${esc(c)} ${dash(v)}`;
       return `<td style="background:${sbFill[res] || 'transparent'}" title="${tip}"><b>${dash(v)}</b></td>`;
     }).join('');
     const mgr = t.manager ? esc(t.manager) : '<span style="color:var(--mut)">—</span>';
@@ -371,12 +354,15 @@ function sbControls(d) {
     teams.map(t => `<option value="${t.team_id}"${SB.team === t.team_id ? ' selected' : ''}>${esc(sbShort(t.name))}${t.manager ? ' · ' + esc(t.manager) : ''}</option>`).join('');
   return `<p class="meta">Week ${sbSel('sbweek', wkOpts)} &nbsp; Team ${sbSel('sbteam', tmOpts)}</p>
     <div id="sbbody"></div>
-    <p class="foot">Cells carry the actual per-cat numbers (live week: projected end-of-week
-      totals, same engine as the Matchup tab); fill = the row team's W/L/D in that category
-      vs the table owner. Blue border + ◆ = the week's real matchup. Week selected: one
-      table per team, yours first. Team selected: one table per week, all from that team's
-      view. Yahoo masks manager nicknames on this league — names appear once the
-      commissioner mapping is stored.</p>`;
+    <p class="foot">Cells carry the actual per-cat numbers (Yahoo's own weekly totals;
+      the live week's running totals refresh with the daily snapshot, and any
+      not-yet-scored week falls back to the store's banked tally — the chip says
+      which). Fill = the table owner's W/L/D in that category vs the row team:
+      <b>green = owner winning</b>, red = owner losing, gray = tied. Blue border + ◆ =
+      the week's real matchup. Week selected: one table per team, yours first. Team
+      selected: one table per week, all from that team's view. Yahoo masks manager
+      nicknames on this league — names appear once the commissioner mapping is
+      stored.</p>`;
 }
 
 async function sbRender(el) {

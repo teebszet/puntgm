@@ -30,22 +30,20 @@ retired 2026-11-24 in favor of this surface.
   team, the signed-in team's first) and a **team** renders one table per week
   from that team's perspective. Rows are the 12 teams with columns team,
   manager, and the 9 categories; cells carry the actual per-cat numbers (not a
-  W-L record), filled by the row team's win/loss/draw in that category vs the
-  table owner, and the owner's real-matchup row is blue-bordered. Completed
-  weeks read
+  W-L record), filled by the table owner's win/loss/draw in that category vs
+  the row team — green = owner winning (Tim, 2026-12-04 flip) — and the owner's
+  real-matchup row is blue-bordered. Every week reads
   Yahoo's own weekly team totals — backfilled from the scoreboard endpoint's
   `team_stats` by `scripts/backfill_matchup_stats.py` into `matchup_team_stats`
-  (idempotent; runs daily inside the snapshot pipeline) — and fall back to the
-  store's banked tally with the source stated in the UI, since banked tallies
-  drift from Yahoo when a wire move posts after the morning lineup read (week 5
-  2026-11: store read 4-5, Yahoo scored 2-7). The payload still carries the
-  all-pairs records (`pairs`) the 2026-11-27 matrix was built on; the live week
-  projects every team
-  with `Projector.project_side` (unrounded per-side totals, extracted from
-  `project()` for this), so a real matchup's cell — totals and win probability —
-  stays number-identical to the Matchup tab; every other pair is priced with the
-  engine's own Φ((a−b)/√(σa²+σb²)). A team with no active matchup is left out of
-  the live matrix.
+  (idempotent; runs daily inside the snapshot pipeline; since 2026-12-04 that
+  includes the live week, whose `team_stats` are the running totals) — and
+  falls back to the store's banked tally with the source stated in the UI,
+  since banked tallies drift from Yahoo when a wire move posts after the
+  morning lineup read (week 5 2026-11: store read 4-5, Yahoo scored 2-7). The
+  payload still carries the all-pairs records (`pairs`) the 2026-11-27 matrix
+  was built on. The scoreboard carries no projections — the Matchup tab keeps
+  them; the live week's cells are actuals-to-date and its chip reads
+  "Yahoo actuals — week in progress".
 
   Manager names come from `teams.manager_name`, filled daily by
   `scripts/backfill_team_managers.py` (also inside the snapshot pipeline). Yahoo

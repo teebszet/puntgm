@@ -1,1 +1,1 @@
-vendored from fantasy_gm tree ed64694f3c165fc6374f0ac2d93b3353b707b575 at 2026-12-03T15:10:13+0000
+vendored from fantasy_gm tree 867edabd87b7f5a983ba0034465227eb3c0d00e3 at 2026-12-04T07:19:34+0000
