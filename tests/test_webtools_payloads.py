@@ -183,3 +183,129 @@ def test_games_remaining_prices_covering_read_not_fold():
     # 2 LAL games to t.8 (and none to t.9, where the fold never saw him) -> 5.
     assert games_remaining(s, league, f"{league}.t.8", "2026-11-30") == 3
     assert games_remaining(s, league, f"{league}.t.9", "2026-11-30") == 2
+
+
+# --- Yahoo-actuals banked base (2026-12-06) -------------------------------------
+#
+# The Matchup tab banks Yahoo's own weekly totals when they align with the store's
+# box coverage (fetch date == as_of); misaligned or component-less actuals must fall
+# back to the store tally with the stale flag set, never silently mix the two
+# sources of record. See payloads._yahoo_banked / matchup_payload.
+
+def _seed_yahoo_actuals(fx, *, t00_pts_delta: float = 0.0,
+                        known_from: str | None = None,
+                        with_progress: bool = True):
+    """Store Yahoo actuals (+ progress) for both sides of T00's matchup, mirroring
+    the store's own banked base — so a clean seed must leave every number unchanged.
+    ``known_from`` defaults to as_of (the aligned case)."""
+    from fantasy_gm.config import PERCENTAGE_CATEGORIES
+
+    store, league, as_of = fx.store, fx.league_id, fx.as_of
+    full = store.resolve_team_id(league, "T00") or "T00"
+    matchup = store.matchup_for_team(league, full, as_of)
+    assert matchup is not None, "the fixture league has an active matchup mid-week"
+    kf = known_from or as_of
+    state = store.league_state_asof(league, as_of)
+    for side in (matchup.team_a, matchup.team_b):
+        roster = state.rosters.get(side, [])
+        tally = state.category_tally.get(side, {})
+        counting = {c: float(v) for c, v in tally.items()
+                    if c not in PERCENTAGE_CATEGORIES}
+        if side == full:
+            counting["pts"] = counting.get("pts", 0.0) + t00_pts_delta
+        comps = store.banked_totals_for_team(
+            league, side, matchup.period_start, as_of,
+            ["fgm", "fga", "ftm", "fta"], fallback_ids=roster)
+        fga, fta = comps.get("fga", 0.0), comps.get("fta", 0.0)
+        stats = {**counting,
+                 "fg_pct": comps.get("fgm", 0.0) / fga if fga else 0.0,
+                 "ft_pct": comps.get("ftm", 0.0) / fta if fta else 0.0}
+        store.add_matchup_team_stats(league, matchup.period_index, side, stats, kf)
+        if with_progress:
+            store.add_matchup_week_progress(
+                league, matchup.period_index, side,
+                5, 0, 10,
+                comps.get("fgm", 0.0), fga, comps.get("ftm", 0.0), fta, kf)
+    return matchup
+
+
+def test_matchup_payload_yahoo_banked_number_identical_to_store_base(fx):
+    """Actuals equal to the store's own banked base leave every number unchanged."""
+    config = Config()
+    legacy = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    _seed_yahoo_actuals(fx)
+    payload = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    assert payload["banked_source"] == "yahoo"
+    assert payload["banked_stale"] is False
+    assert payload["banked_known_from"] == fx.as_of
+    assert "Yahoo's own weekly totals" in payload["banked_note"]
+    for new, old in zip(payload["categories"], legacy["categories"]):
+        assert new["category"] == old["category"]
+        assert (new["mine"], new["opp"], new["mine_std"], new["opp_std"]) == \
+            (old["mine"], old["opp"], old["mine_std"], old["opp_std"])
+        assert (new["win_prob"], new["label"]) == (old["win_prob"], old["label"])
+
+
+def test_matchup_payload_yahoo_banked_pts_delta_moves_only_totals(fx):
+    """+25 banked pts of Yahoo actuals shifts the pts total by exactly 25 and never
+    the σ — the banked base carries no variance."""
+    config = Config()
+    legacy = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    _seed_yahoo_actuals(fx, t00_pts_delta=25.0)
+    payload = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    assert payload["banked_source"] == "yahoo"
+    old = {r["category"]: r for r in legacy["categories"]}
+    new = {r["category"]: r for r in payload["categories"]}
+    assert abs(new["pts"]["mine"] - old["pts"]["mine"] - 25.0) < 0.051
+    assert new["pts"]["mine_std"] == old["pts"]["mine_std"]
+    assert new["pts"]["opp"] == old["pts"]["opp"]
+
+
+def test_matchup_payload_stale_falls_back_on_known_from_mismatch(fx):
+    """Actuals fetched on a different date than the box coverage double-count or
+    understate — fall back to the store tally, flag stale, numbers unchanged."""
+    config = Config()
+    legacy = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    _seed_yahoo_actuals(fx, known_from="2025-11-12")
+    payload = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    assert payload["banked_source"] == "store"
+    assert payload["banked_stale"] is True
+    assert payload["banked_known_from"] == "2025-11-12"
+    assert payload["banked_note"].startswith("Stale")
+    for new, old in zip(payload["categories"], legacy["categories"]):
+        assert (new["mine"], new["opp"]) == (old["mine"], old["opp"])
+
+
+def test_matchup_payload_stale_falls_back_without_components(fx):
+    """Aligned actuals without the FGM/FGA, FTM/FTA components can't drive the
+    ratio math — same fallback, same stale flag."""
+    config = Config()
+    legacy = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    _seed_yahoo_actuals(fx, with_progress=False)
+    payload = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    assert payload["banked_source"] == "store"
+    assert payload["banked_stale"] is True
+    for new, old in zip(payload["categories"], legacy["categories"]):
+        assert (new["mine"], new["opp"]) == (old["mine"], old["opp"])
+
+
+def test_project_side_banked_components_passthrough(fx):
+    """banked_components equal to the store-derived components must produce
+    bit-identical rate-cat totals (the override is pure plumbing)."""
+    from fantasy_gm.engine.projection import Projector
+
+    config = Config()
+    proj = Projector(config=config)
+    store, league, as_of = fx.store, fx.league_id, fx.as_of
+    full = store.resolve_team_id(league, "T00") or "T00"
+    matchup = store.matchup_for_team(league, full, as_of)
+    state = store.league_state_asof(league, as_of)
+    roster = state.rosters.get(full, [])
+    comps = store.banked_totals_for_team(
+        league, full, matchup.period_start, as_of,
+        ["fgm", "fga", "ftm", "fta"], fallback_ids=roster)
+    without, _, _ = proj.project_side(store, league, full, as_of, state, matchup)
+    with_ovr, _, _ = proj.project_side(store, league, full, as_of, state, matchup,
+                                       banked_components=comps)
+    assert with_ovr["fg_pct"] == without["fg_pct"]
+    assert with_ovr["ft_pct"] == without["ft_pct"]

@@ -15,6 +15,9 @@ first-class so a coin-flip category reads like a coin flip.
 
 from __future__ import annotations
 
+import datetime as dt
+from dataclasses import replace
+
 from fantasy_gm.config import CATEGORY_DIRECTION, PERCENTAGE_CATEGORIES, Config
 from fantasy_gm.engine.projection import Projector
 from fantasy_gm.models import MatchupProjection
@@ -104,19 +107,104 @@ def _cat_rows(proj: MatchupProjection) -> list[dict]:
     return rows
 
 
+def _yahoo_banked(store, config: Config, league_id: str, week: int, team_id: str,
+                  as_of: str) -> tuple[dict, dict, str] | None:
+    """(counting tally, rate components, known_from) when Yahoo's own weekly totals
+    are usable as this side's banked base, else None.
+
+    Usable = actuals and progress rows exist for the team-week, every counting
+    category is present, and the actuals' fetch date equals ``as_of`` — i.e. Yahoo
+    covers exactly the store's box coverage, never more. When Yahoo was fetched on
+    a later date than the day after the newest box, its actuals include games the
+    store's boxes lack and projecting the remaining window on top would double-count
+    them (the 2026-12-05 failure class) — so the caller falls back to the store
+    tally and flags the tab stale instead.
+    """
+    row = store.matchup_team_stats_with_known_from(league_id, week, team_id)
+    if row is None or row["known_from"] != as_of:
+        return None
+    stats = row["stats"]
+    counting = {c: float(stats[c]) for c in stats if c not in _RATE_CATS}
+    missing = [c for c in config.categories if c not in _RATE_CATS and c not in counting]
+    if missing:
+        return None
+    prog = store.matchup_week_progress(league_id, week, team_id)
+    keys = ("fgm", "fga", "ftm", "fta")
+    if prog is None or any(prog.get(k) is None for k in keys):
+        return None
+    return counting, {k: float(prog[k]) for k in keys}, row["known_from"]
+
+
 def matchup_payload(store, config: Config, league_id: str, team_id: str, as_of: str,
                     *, projector: Projector | None = None) -> dict | None:
     """Tool 2: the current matchup, both sides as distributions, per category.
 
     ``None`` when the team has no active matchup on ``as_of``.
+
+    Banked base (2026-12-06): when the backfill has stored Yahoo's own weekly
+    totals for the live week **and** they align with the store's box coverage
+    (fetch date == as_of), both sides bank Yahoo's actuals — counting cats inject
+    as the tally, fg%/ft% components via ``banked_components`` — and only the
+    remaining schedule is projected. This kills the stale-boxes understatement
+    class (2026-12-05: the store missed the night's boxes, so the tab read a +88
+    pts lead while Yahoo scored it +160). Anything misaligned or missing falls
+    back to the store tally and flags ``banked_stale`` instead of guessing.
     """
-    proj = (projector or Projector(config=config)).project(
+    projector = projector or Projector(config=config)
+    proj = projector.project(
         store, league_id, store.resolve_team_id(league_id, team_id) or team_id, as_of)
     if not proj.opponent_id:
         return None
     names = team_names(store, league_id)
     team_id = proj.team_id
     matchup = store.matchup_for_team(league_id, team_id, as_of)
+    week = proj.period_index
+
+    banked_source = "store"
+    banked_known_from: str | None = None
+    banked_stale = False
+    if week >= 1:
+        mine = _yahoo_banked(store, config, league_id, week, team_id, as_of)
+        opp = _yahoo_banked(store, config, league_id, week, proj.opponent_id, as_of)
+        if mine and opp:
+            state = store.league_state_asof(league_id, as_of)
+            state_mine = replace(state, category_tally={
+                **state.category_tally, team_id: mine[0]})
+            state_opp = replace(state, category_tally={
+                **state.category_tally, proj.opponent_id: opp[0]})
+            totals_mine, _, _ = projector.project_side(
+                store, league_id, team_id, as_of, state_mine, matchup,
+                banked_components=mine[1])
+            totals_opp, _, _ = projector.project_side(
+                store, league_id, proj.opponent_id, as_of, state_opp, matchup,
+                banked_components=opp[1])
+            proj = projector._assemble(as_of, league_id, team_id, proj.opponent_id,
+                                       week, totals_mine, totals_opp, config.categories)
+            banked_source = "yahoo"
+            banked_known_from = mine[2]
+        else:
+            actuals = (store.matchup_team_stats_with_known_from(league_id, week, team_id)
+                       or store.matchup_team_stats_with_known_from(
+                           league_id, week, proj.opponent_id))
+            if actuals is not None:
+                # Actuals exist for the week but are not usable (fetch date off the
+                # box coverage, or components missing) — the tab banks the store
+                # tally, so say so loudly instead of silently disagreeing with Yahoo.
+                banked_stale = True
+                banked_known_from = actuals["known_from"]
+
+    boxes_through = (dt.date.fromisoformat(as_of) - dt.timedelta(days=1)).isoformat()
+    if banked_source == "yahoo":
+        note = (f"Banked = Yahoo's own weekly totals (fetched {banked_known_from}) "
+                f"+ projected remaining; store boxes cover through {boxes_through}.")
+    elif banked_stale:
+        note = (f"Stale: Yahoo's weekly totals (fetched {banked_known_from}) don't align "
+                f"with the store's boxes (through {boxes_through}) — banking the store "
+                f"tally; the next refresh heals this.")
+    else:
+        note = (f"Banked = store box scores through {boxes_through} "
+                f"(no aligned Yahoo totals stored for this week).")
+
     return {
         "as_of": proj.as_of,
         "league_id": league_id,
@@ -132,6 +220,10 @@ def matchup_payload(store, config: Config, league_id: str, team_id: str, as_of: 
             "opp": games_remaining(store, league_id, proj.opponent_id, as_of),
         },
         "categories": _cat_rows(proj),
+        "banked_source": banked_source,
+        "banked_known_from": banked_known_from,
+        "banked_stale": banked_stale,
+        "banked_note": note,
     }
 
 

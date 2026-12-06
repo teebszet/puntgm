@@ -192,6 +192,7 @@ async function loadMatchup() {
         ${esc(d.period_start)} → ${esc(d.period_end)} · games remaining:
         ${dash(d.games_remaining.mine)} vs ${dash(d.games_remaining.opp)}
         (Yahoo-comparable: per-day scheduled starters, bench/IL/OUT never count)</p>
+      <p class="meta"${d.banked_stale ? ' style="color:#d05a63"' : ''}>${esc(d.banked_note)}</p>
       <div class="tscroll"><table><thead><tr><th class="l">Cat</th><th>Yours</th><th>Theirs</th>
         <th></th><th>Win%</th><th>Read</th></tr></thead><tbody>${rows}</tbody></table></div>
       <p class="foot">25th–75th percentile bands from actual per-game σ. A band that

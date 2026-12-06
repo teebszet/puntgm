@@ -61,14 +61,22 @@ class Projector:
         self.shrink_percentages = shrink_percentages
 
     def project_side(
-        self, store, league_id: str, team_id: str, as_of: str, state, matchup
+        self, store, league_id: str, team_id: str, as_of: str, state, matchup,
+        banked_components: dict[str, float] | None = None,
     ) -> tuple[dict, list | None, dict | None]:
         """Unrounded ``{cat: (projected total, σ)}`` for one side of ``matchup``, plus
         the scheduled-lineup inputs behind it — the per-side half of :meth:`project`,
         extracted so league-wide surfaces (the all-pairs scoreboard matrix) price
         every team with the engine's own math instead of re-deriving its plumbing.
         ``state`` is ``store.league_state_asof(league_id, as_of)``; raises
-        ``KeyError`` on an unknown league."""
+        ``KeyError`` on an unknown league.
+
+        ``banked_components`` (when given) replaces the store-derived banked
+        makes/attempts for the percentage categories — the Matchup tab's
+        Yahoo-actuals banked base (2026-12-06): when the tab banks Yahoo's own
+        weekly totals, the fg%/ft% ratio math must start from Yahoo's FGM/FGA and
+        FTM/FTA, not the store's player-log tally, or the rate cats silently mix
+        two sources of record."""
         meta = store.league_meta(league_id)
         if meta is None:
             raise KeyError(f"unknown league {league_id!r}")
@@ -90,7 +98,8 @@ class Projector:
             store, state.category_tally.get(team_id, {}), state.rosters.get(team_id, []),
             as_of, matchup.period_start, matchup.period_end, self.config.categories,
             meta["season"], active_ids=active, per_day_games=per_day,
-            league_id=league_id, team_id=team_id)
+            league_id=league_id, team_id=team_id,
+            banked_components=banked_components)
         return totals, active, per_day
 
     def project(
@@ -286,12 +295,18 @@ class Projector:
         categories, season: str | None = None, active_ids: list[str] | None = None,
         per_day_games: dict[str, int] | None = None, league_id: str | None = None,
         team_id: str | None = None,
+        banked_components: dict[str, float] | None = None,
     ) -> dict[str, tuple[float, float]]:
         """Return {cat: (projected_total, projected_std)} for a roster over the period.
         Counting cats: banked tally + Σ(remaining games × expected/g), variance Σ rg·σ².
         Percentage cats (A8): project makes and attempts separately, then the ratio, with a
         binomial standard error — never a sum of per-game percentages. Only remaining games
         change with the roster, which is what makes an add/drop swap re-projectable.
+
+        ``banked_components`` (when given) replaces the store-derived banked
+        makes/attempts for the percentage cats (see :meth:`project_side`): the caller
+        owns where the banked rate components come from, while the banked counting
+        cats still arrive through ``tally``.
 
         ``active_ids`` restricts who accrues remaining games (the platform's scheduled
         lineup: BN/IL accrue nothing); the banked tally is always over ``roster_ids``.
@@ -312,10 +327,9 @@ class Projector:
 
         totals = {c: tally.get(c, 0.0) for c in counting}
         variances = {c: 0.0 for c in counting}
-        # banked (already-played) makes/attempts over [period_start, as_of], credited
-        # at game time when the league context is known (a player added after a game
-        # does not import that game's line — Yahoo credits the team he played for)
-        if comp_keys and league_id and team_id:
+        if banked_components is not None:
+            proj_comp = dict(banked_components)
+        elif comp_keys and league_id and team_id:
             proj_comp = dict(store.banked_totals_for_team(
                 league_id, team_id, period_start, as_of, comp_keys,
                 fallback_ids=roster_ids))

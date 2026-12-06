@@ -98,6 +98,58 @@ def parse_team_stats(raw: dict) -> dict[str, dict[str, float]]:
     return out
 
 
+# Yahoo's scoreboard carries the makes/attempts behind its fg%/ft% as combined
+# "m/a" strings (id scheme above): 9004003 = FGM/FGA, 9007006 = FTM/FTA. The
+# Matchup tab's actuals banked base needs the components — a rate alone can't be
+# combined with projected remaining makes/attempts (A8's ratio math, 2026-12-06).
+COMPONENT_STATS = {"9004003": ("fgm", "fga"), "9007006": ("ftm", "fta")}
+PROGRESS_KEYS = ("completed", "live", "remaining")
+
+
+def parse_team_progress(raw: dict) -> dict[str, dict]:
+    """team_key -> {completed, live, remaining, fgm, fga, ftm, fta} for one week's
+    scoreboard payload, from ``team_remaining_games`` and the combined rate strings.
+    A key may be absent/None when Yahoo omits it — the Matchup tab treats a missing
+    component as not-usable and falls back to the store tally, so this parser never
+    fails loud; the 9-cat totals parser above remains the fail-loud board of record.
+    """
+    try:
+        matchups = raw["fantasy_content"]["league"][1]["scoreboard"]["0"]["matchups"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("scoreboard payload has no matchups — payload shape changed")
+    out: dict[str, dict] = {}
+    for key, entry in matchups.items():
+        if not key.isdigit():
+            continue
+        teams = entry["matchup"]["0"]["teams"]
+        for i in ("0", "1"):
+            team = teams[i]["team"]
+            team_key = team[0][0]["team_key"]
+            detail = team[1]
+            prog: dict = {}
+            counter = detail.get("team_remaining_games", {}).get("total", {})
+            if isinstance(counter, dict):
+                prog["completed"] = counter.get("completed_games")
+                prog["live"] = counter.get("live_games")
+                prog["remaining"] = counter.get("remaining_games")
+            stats_block = detail.get("team_stats", {}).get("stats", {})
+            entries = stats_block.values() if isinstance(stats_block, dict) else stats_block
+            for item in entries:
+                st = item.get("stat", item) if isinstance(item, dict) else {}
+                pair = COMPONENT_STATS.get(str(st.get("stat_id")))
+                if pair and isinstance(st.get("value"), str) and "/" in st["value"]:
+                    makes, atts = st["value"].split("/", 1)
+                    try:
+                        prog[pair[0]] = float(makes)
+                        prog[pair[1]] = float(atts)
+                    except ValueError:
+                        pass
+            out[team_key] = prog
+    if not out:
+        raise RuntimeError("no teams parsed from the scoreboard payload")
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--store", default=DEFAULT_STORE)
@@ -143,6 +195,20 @@ def main() -> int:
         for team_key, values in sorted(stats.items()):
             store.add_matchup_team_stats(args.league, week, team_key, values, today)
             stored_teams += 1
+        progress = parse_team_progress(raw)
+        for team_key in sorted(progress):
+            prog = progress[team_key]
+            if all(prog.get(k) is not None for k in PROGRESS_KEYS) and all(
+                    prog.get(k) is not None for k in ("fgm", "fga", "ftm", "fta")):
+                store.add_matchup_week_progress(
+                    args.league, week, team_key,
+                    int(prog["completed"]), int(prog["live"]), int(prog["remaining"]),
+                    prog["fgm"], prog["fga"], prog["ftm"], prog["fta"], today)
+            else:
+                missing = {k: prog.get(k) for k in PROGRESS_KEYS
+                           + ("fgm", "fga", "ftm", "fta")}
+                print(f"WARN week {week} {team_key}: progress/components incomplete "
+                      f"{missing} — the Matchup tab keeps the store tally for this team")
         line = " · ".join(
             f"{k.removeprefix(league_key + '.')} "
             f"{values['pts']:.0f}p {values['reb']:.0f}r {values['ast']:.0f}a "

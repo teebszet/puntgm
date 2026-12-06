@@ -291,6 +291,34 @@ class Store:
                 self.conn.commit()
             except sqlite3.OperationalError:
                 pass
+        # matchup_week_progress (2026-12-06): Yahoo's live-week roster-game progress
+        # (completed/live/remaining) plus the FGM/FGA and FTM/FTA behind its fg%/ft%
+        # actuals — the Matchup tab's Yahoo-actuals banked base. Same read-only
+        # contract as manager_name above: the bundled snapshot ships the table; a
+        # database missing it that cannot take the CREATE (read-only) skips it and
+        # reads PRAGMA-guard to None, so the tab stays on the store tally.
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(matchup_week_progress)")}
+        if not cols:
+            try:
+                self.conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS matchup_week_progress (
+                        league_id    TEXT NOT NULL,
+                        period_index INTEGER NOT NULL,
+                        team_id      TEXT NOT NULL,
+                        completed    INTEGER,
+                        live         INTEGER,
+                        remaining    INTEGER,
+                        fgm          REAL,
+                        fga          REAL,
+                        ftm          REAL,
+                        fta          REAL,
+                        known_from   TEXT NOT NULL,
+                        PRIMARY KEY (league_id, period_index, team_id)
+                    );
+                """)
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                pass
         # (player, as_of, window) -> participation rate. Read-only derived data on a store
         # whose logs are static during a replay; cleared by upsert_player_logs.
         self._participation_cache: dict[tuple[str, str, int], float] = {}
@@ -491,6 +519,58 @@ class Store:
                 (league_id, period_index),
             )
         }
+
+    def matchup_team_stats_with_known_from(
+        self, league_id: str, period_index: int, team_id: str
+    ) -> dict | None:
+        """``{stats, known_from}`` for one team-week, or None when not backfilled.
+
+        The Matchup tab's actuals-alignment guard needs the fetch date (known_from):
+        Yahoo's totals are usable as the banked base only when they were fetched on
+        the same date the store's boxes cover through — see payloads.matchup_payload.
+        """
+        row = self.conn.execute(
+            """SELECT stats_json, known_from FROM matchup_team_stats
+               WHERE league_id = ? AND period_index = ? AND team_id = ?""",
+            (league_id, period_index, team_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"stats": json.loads(row["stats_json"]), "known_from": row["known_from"]}
+
+    def add_matchup_week_progress(
+        self, league_id: str, period_index: int, team_id: str,
+        completed: int | None, live: int | None, remaining: int | None,
+        fgm: float | None, fga: float | None, ftm: float | None, fta: float | None,
+        known_from: str,
+    ) -> None:
+        """Store one team's Yahoo weekly progress + banked rate components."""
+        self.conn.execute(
+            """INSERT OR REPLACE INTO matchup_week_progress(
+                   league_id, period_index, team_id,
+                   completed, live, remaining, fgm, fga, ftm, fta, known_from)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (league_id, period_index, team_id,
+             completed, live, remaining, fgm, fga, ftm, fta, known_from),
+        )
+        self.conn.commit()
+
+    def matchup_week_progress(
+        self, league_id: str, period_index: int, team_id: str
+    ) -> dict | None:
+        """Yahoo weekly progress + components for one team-week, or None.
+
+        None both when the row is missing and when the table itself is (a read-only
+        snapshot created before 2026-12-06) — callers fall back either way."""
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(matchup_week_progress)")}
+        if "completed" not in cols:
+            return None
+        row = self.conn.execute(
+            """SELECT * FROM matchup_week_progress
+               WHERE league_id = ? AND period_index = ? AND team_id = ?""",
+            (league_id, period_index, team_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def matchup_periods(self, league_id: str) -> list[dict]:
         """Distinct matchup periods, ordered: ``[{week, start, end}]``."""
