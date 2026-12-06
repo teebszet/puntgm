@@ -8,12 +8,20 @@ lane: it carries the night's full box-score backfill. But Yahoo's transactions p
 lineups, and every games-remaining price lags a day (2026-11-30: the tool served 24
 games remaining while Yahoo's counter read 54).
 
-One pass of the shared refresh wires with the box-score backfill pre-marked done:
-at 13:00 ET no new finals exist (the morning run owns them, and skipping the
-backfill keeps the snapshot's as_of at "the morning after the last game"), while
-statuses, roster moves, dated scheduled lineups, the matchup calendar and the ESPN
-slate all refresh post-waiver. The snapshot commit itself is a separate shell step
-(scripts/puntgm_midday_refresh.sh -> puntgm_daily_snapshot.sh).
+One pass of the shared refresh wires with the box-score backfill INCLUDED: at
+13:00 ET no same-day finals exist (the first NBA tip is ~19:00 ET), so the fetch
+can only add the previous night's finals — which is exactly the recovery lane
+this run exists to be. The 2026-12-06 class: the 01:30 ET box backfill died on a
+connection reset and the old pre-mark ({box_backfill_date: today}) meant the
+missed night waited for the NEXT 01:30 ET run — 24 hours of stale banked stats.
+Backfilling here heals a missed night the same day, and as_of still lands on
+"the morning after the last game" automatically: the fetch adds only finals that
+already completed, so max(game_date) moves to the last played date and never
+past it. Statuses, roster moves, dated scheduled lineups, the matchup calendar
+and the ESPN slate still refresh post-waiver. The snapshot commit itself is a
+separate shell step (scripts/puntgm_midday_refresh.sh -> puntgm_daily_snapshot.sh),
+and the snapshot shell's freshness cert fails the push when boxes lag a completed
+slate.
 
 Idempotent: every wire is an idempotent upsert, so a re-run just re-refreshes.
 """
@@ -21,7 +29,6 @@ Idempotent: every wire is an idempotent upsert, so a re-run just re-refreshes.
 from __future__ import annotations
 
 import importlib.util
-import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -43,12 +50,10 @@ def main() -> int:
     config = Config()
     store = Store(config.db_path)
     mod = _load_wires()
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    # cadence pre-marks today's box backfill as done: the 14:30 run owns finals, and
-    # skipping the backfill here keeps max(game_date) — the snapshot's as_of — stable.
-    result = mod.run_refresh_wires(
-        store, print, "yahoo-478.l.25733", cadence={"box_backfill_date": today}
-    )
+    # cadence=None: the box-score backfill RUNS here too — see the module docstring
+    # (the 2026-12-06 pre-mark removal). It only ever adds finals that already
+    # completed, so as_of cannot run past "the morning after the last game".
+    result = mod.run_refresh_wires(store, print, "yahoo-478.l.25733")
     print(f"wires changed={result['changed']} "
           f"schedule_window_end={result['schedule_window_end']}")
     return 0
