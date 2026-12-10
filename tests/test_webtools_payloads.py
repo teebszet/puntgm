@@ -246,6 +246,27 @@ def test_matchup_payload_yahoo_banked_number_identical_to_store_base(fx):
         assert (new["win_prob"], new["label"]) == (old["win_prob"], old["label"])
 
 
+def test_matchup_payload_yahoo_banked_across_zero_game_gap(fx):
+    """2026-12-10 class: a zero-game day (NBA Cup break) leaves as_of stalled on
+    the day after the last box while the actuals fetch stamps known_from one day
+    ahead — coverage is identical, so banking must stay aligned, not flag stale."""
+    config = Config()
+    n = fx.store.conn.execute(
+        "SELECT COUNT(*) AS n FROM games WHERE game_date = '2025-11-11'"
+    ).fetchone()["n"]
+    assert n == 0, "fixture must hold a zero-game as_of for this class"
+    legacy = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    _seed_yahoo_actuals(fx, known_from="2025-11-12")
+    payload = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
+    assert payload["banked_source"] == "yahoo"
+    assert payload["banked_stale"] is False
+    assert payload["banked_known_from"] == "2025-11-12"
+    assert "Yahoo's own weekly totals" in payload["banked_note"]
+    for new, old in zip(payload["categories"], legacy["categories"]):
+        assert (new["mine"], new["opp"], new["mine_std"], new["opp_std"]) == \
+            (old["mine"], old["opp"], old["mine_std"], old["opp_std"])
+
+
 def test_matchup_payload_yahoo_banked_pts_delta_moves_only_totals(fx):
     """+25 banked pts of Yahoo actuals shifts the pts total by exactly 25 and never
     the σ — the banked base carries no variance."""
@@ -262,9 +283,15 @@ def test_matchup_payload_yahoo_banked_pts_delta_moves_only_totals(fx):
 
 
 def test_matchup_payload_stale_falls_back_on_known_from_mismatch(fx):
-    """Actuals fetched on a different date than the box coverage double-count or
-    understate — fall back to the store tally, flag stale, numbers unchanged."""
+    """Actuals fetched past a gap holding GAMES the boxes lack double-count — the
+    2026-12-05 class: fall back to the store tally, flag stale, numbers unchanged.
+    The fixture's 2025-11-11 (as_of) is naturally zero-game, so a game is inserted
+    into the fetch gap to make the coverage genuinely wider than the boxes."""
     config = Config()
+    fx.store.conn.execute(
+        """INSERT INTO games(game_id, season, game_date, home_team, away_team)
+           VALUES ('gapg', ?, '2025-11-11', 'ATL', 'PHI')""", (fx.season,))
+    fx.store.conn.commit()
     legacy = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)
     _seed_yahoo_actuals(fx, known_from="2025-11-12")
     payload = matchup_payload(fx.store, config, fx.league_id, "T00", fx.as_of)

@@ -113,16 +113,32 @@ def _yahoo_banked(store, config: Config, league_id: str, week: int, team_id: str
     are usable as this side's banked base, else None.
 
     Usable = actuals and progress rows exist for the team-week, every counting
-    category is present, and the actuals' fetch date equals ``as_of`` — i.e. Yahoo
-    covers exactly the store's box coverage, never more. When Yahoo was fetched on
-    a later date than the day after the newest box, its actuals include games the
-    store's boxes lack and projecting the remaining window on top would double-count
-    them (the 2026-12-05 failure class) — so the caller falls back to the store
-    tally and flags the tab stale instead.
+    category is present, and the actuals' coverage matches the store's boxes —
+    fetch date equal to ``as_of``, or ahead of it across a gap that held no NBA
+    games (Cup break, All-Star): Yahoo then covers exactly the store's box
+    coverage, never more. When Yahoo was fetched past a gap containing games the
+    store's boxes lack, its actuals include those games and projecting the
+    remaining window on top would double-count them (the 2026-12-05 failure
+    class); a fetch older than ``as_of`` undercounts the base — so the caller
+    falls back to the store tally and flags the tab stale instead.
     """
     row = store.matchup_team_stats_with_known_from(league_id, week, team_id)
-    if row is None or row["known_from"] != as_of:
+    if row is None:
         return None
+    known_from = row["known_from"]
+    if known_from != as_of:
+        # Alignment is about covered GAMES, not the calendar: as_of is the day
+        # after the store's newest box, known_from the day after the newest game
+        # Yahoo covers. A fetch date ahead of as_of stays usable when the gap
+        # between them held zero games — the store's own games table is the
+        # league-wide slate (whole-window merge, 2026-11-30), so zero rows means
+        # zero games, and on such a day Yahoo's totals cover exactly the boxes.
+        gap_games = store.conn.execute(
+            "SELECT COUNT(*) AS n FROM games WHERE game_date >= ? AND game_date < ?",
+            (as_of, known_from),
+        ).fetchone()["n"]
+        if known_from < as_of or gap_games > 0:
+            return None
     stats = row["stats"]
     counting = {c: float(stats[c]) for c in stats if c not in _RATE_CATS}
     missing = [c for c in config.categories if c not in _RATE_CATS and c not in counting]
@@ -143,7 +159,8 @@ def matchup_payload(store, config: Config, league_id: str, team_id: str, as_of: 
 
     Banked base (2026-12-06): when the backfill has stored Yahoo's own weekly
     totals for the live week **and** they align with the store's box coverage
-    (fetch date == as_of), both sides bank Yahoo's actuals — counting cats inject
+    (fetch date == as_of, or ahead of it across a zero-game gap), both sides bank
+    Yahoo's actuals — counting cats inject
     as the tally, fg%/ft% components via ``banked_components`` — and only the
     remaining schedule is projected. This kills the stale-boxes understatement
     class (2026-12-05: the store missed the night's boxes, so the tab read a +88
