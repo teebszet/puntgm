@@ -138,16 +138,33 @@ def get_store(settings: Settings) -> Store:
 
 
 def snapshot_as_of(store: Store) -> str:
-    """The snapshot's run date: the day after its newest banked box score.
+    """The snapshot's data currency: the day after its newest banked box score, or
+    the newest Yahoo-actuals fetch date when that runs ahead.
 
-    The watcher refreshes after games end, so "the morning after the last game" is
-    the as-of every digest and wire read has used — derived from the data itself,
+    The watcher refreshes daily, so on a normal morning both dates agree and the
+    as-of stays "the morning after the last game" — derived from the data itself,
     never from this machine's clock (a serverless function's clock means nothing).
+    On a zero-game day (NBA-Cup break) the box-derived date stalls while the daily
+    wires keep landing: statuses, lineups and the actuals fetch are stamped with
+    their fetch date, and pricing health/lineups at the stalled date re-prices a
+    day of real moves as if they never happened (live 2026-12-10: Powell's ACTIVE
+    and Luka's OUT were both stamped Dec 10 and invisible to a Dec-9 as-of). The
+    actuals fetch date is the store's own data-currency stamp — the banked-actuals
+    alignment (``payloads._yahoo_banked``) reads the same pair — so advancing to it
+    keeps the two conventions coherent. If the actuals fetch fails, its known_from
+    stays behind and the as-of degrades to the box-derived date.
     """
     row = store.conn.execute("SELECT MAX(game_date) AS d FROM player_logs").fetchone()
     if not row or not row["d"]:
         raise RuntimeError("snapshot has no player logs")
-    return (dt.date.fromisoformat(row["d"]) + dt.timedelta(days=1)).isoformat()
+    box_as_of = dt.date.fromisoformat(row["d"]) + dt.timedelta(days=1)
+    kf = store.conn.execute(
+        "SELECT MAX(known_from) AS k FROM matchup_team_stats").fetchone()["k"]
+    if kf:
+        fetched = dt.date.fromisoformat(kf)
+        if fetched > box_as_of:
+            return fetched.isoformat()
+    return box_as_of.isoformat()
 
 
 # --- session cookie (HMAC-signed, stdlib only) --------------------------------

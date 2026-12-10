@@ -79,6 +79,30 @@ def test_health_reports_snapshot_basis(snapshot):
     assert body["as_of"] > newest
 
 
+def test_snapshot_as_of_advances_to_the_fetch_date(snapshot):
+    """A zero-game day stalls the box-derived as-of while the daily actuals fetch
+    stamps today's date — the served as-of must follow the fetch (the wires' health
+    and lineup stamps ride it), never price a day of real moves as if it never
+    happened (2026-12-10: Powell's ACTIVE stamped Dec 10, invisible to Dec-9)."""
+    _client, league_id, path = snapshot
+    store = Store(path)
+    box_as_of = api.snapshot_as_of(store)
+    league_rows = store.conn.execute(
+        "SELECT period_index FROM matchups WHERE league_id=? ORDER BY period_index DESC LIMIT 1",
+        (league_id,)).fetchall()
+    week = league_rows[0]["period_index"]
+    store.add_matchup_team_stats(league_id, week, "T00",
+                                 {"pts": 1.0, "fg_pct": 0.5, "ft_pct": 0.5},
+                                 known_from="2030-01-01")
+    assert api.snapshot_as_of(store) == "2030-01-01"
+    assert api.snapshot_as_of(store) > box_as_of
+    # fetch date behind the boxes (fetch failed) degrades to the box-derived date
+    store.conn.execute("UPDATE matchup_team_stats SET known_from='2020-01-01'")
+    store.conn.commit()
+    assert api.snapshot_as_of(store) == box_as_of
+    store.close()
+
+
 def test_tools_deny_unsigned_and_unconfigured(snapshot, monkeypatch):
     client, _, _ = snapshot
     for path in ("/api/tools/wire-lines", "/api/tools/fixture-grid",
