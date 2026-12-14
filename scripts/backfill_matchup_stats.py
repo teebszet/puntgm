@@ -11,7 +11,8 @@ actuals for every week and uses the store tally only as a labelled fallback.
 Idempotent: every week that has started is re-fetched and upserted (INSERT OR
 REPLACE), so re-running converges — the live week's totals advance each daily
 run as games play out, then freeze once the week completes. Only weeks with
-``period_start <= today`` are fetched (future weeks don't exist yet). Fails
+``period_start <= today`` are fetched (future weeks don't exist yet; ``today``
+is the league's ET date — see ``league_today``). Fails
 loud: a week whose teams are missing any scoring category aborts the run rather
 than storing a partial board of record.
 
@@ -24,10 +25,11 @@ Run (daily, right before the snapshot commit — see puntgm_daily_snapshot.sh):
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import sys
-from datetime import date, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -47,6 +49,27 @@ STAT_ID_TO_CAT = {
 }
 REQUIRED_CATS = ("pts", "reb", "ast", "stl", "blk", "fg3m", "tov", "fg_pct", "ft_pct")
 RATE_CATS = ("fg_pct", "ft_pct")
+
+
+def league_today(now: dt.datetime | None = None) -> str:
+    """Today in the store's date space: the league's ET date.
+
+    The store's whole date space — ``player_logs.game_date``, the matchups
+    calendar's ``period_start``/``period_end`` (Yahoo's own calendar for this US
+    league) and the snapshot freshness cert — is ET-dated, so the week gate
+    ("has ``period_start`` arrived?") and the ``known_from`` stamp must use the
+    same clock. The stamp feeds ``snapshot_as_of``'s max() against the
+    box-derived date (``MAX(game_date) + 1``, an ET date), so a stamp from any
+    other timezone can jump past a game day the league hasn't finished playing:
+    2026-12-14 live, the 02:00 HKT midday run (= 13:00 ET Sunday) stamped
+    ``known_from=2026-12-14`` with ``date.today()`` (the Mac's HKT date) while
+    week 7 (2026-11-30 → 2026-12-13) was still playing its final Sunday slate —
+    the tools then served week 8 as the live matchup (Tim's report, 2026-12-14).
+    ET, not UTC, because the two diverge 19:00–24:00 ET and a manual snapshot
+    push can land in that window.
+    """
+    instant = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    return instant.astimezone(ZoneInfo("America/New_York")).date().isoformat()
 
 
 def fetch_scoreboard(league_key: str, week: int, token: str) -> dict:
@@ -157,8 +180,8 @@ def main() -> int:
                     help="where the Yahoo token files live")
     ap.add_argument("--league", default=DEFAULT_LEAGUE,
                     help="store league id (yahoo-prefixed)")
-    ap.add_argument("--today", default=date.today().isoformat(),
-                    help="override today (UTC date) — weeks ending before it backfill")
+    ap.add_argument("--today", default=None,
+                    help="override today (league/ET date) — weeks with start ≤ it backfill")
     args = ap.parse_args()
 
     from fantasy_gm.data.store import Store
@@ -167,7 +190,7 @@ def main() -> int:
     data_dir = Path(args.data_dir)
     token_path = data_dir / "yahoo_access_token.txt"
     league_key = args.league.removeprefix("yahoo-")
-    today = args.today
+    today = args.today or league_today()
 
     store = Store(args.store)
     periods = [p for p in store.matchup_periods(args.league) if p["start"] <= today]
