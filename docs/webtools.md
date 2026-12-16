@@ -99,7 +99,12 @@ routes (`auth_ready=false`).
 - The Vercel function is self-contained: it imports a **vendored copy** of
   `fantasy_gm` (`api/fantasy_gm/`) and reads a **bundled snapshot**
   (`api/store/snapshot.sqlite`), both committed in-repo. `vercel.json` carries
-  `includeFiles: "**"` — a single string glob; an array fails config validation.
+  `includeFiles: "api/**"` — the glob resolves against the PROJECT ROOT (not the
+  function dir), and it must stay scoped to the api tree: under the uv-based
+  Python builder (rolled out ~2026-12-16), `includeFiles: "**"` swept the whole
+  repo — root `fantasy_gm` source with its `nba_api` imports, plus the build
+  venv — into the bundle and builds died at 264.37 MB vs the 225 MB function
+  limit (fix `cdadb3c`). Keep it a single string glob; arrays fail validation.
 - The committed `site/dist` board is the **board of record**. A rebuild at the
   same `as_of` still shifts every z-score (league-rate/usage drift under the
   fixed date), so re-base only through the explicit rebuild flow — never by
