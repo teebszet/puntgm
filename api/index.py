@@ -23,8 +23,8 @@ Deployment shape (scripts/deploy_webtools.py prepares, then verifies):
   local run against the real store still serves every payload.
 
 Routes: /api/health, /api/auth/{login,callback,logout,me}, /api/tools/{wire-lines,
-fixture-grid,matchup,schedule-grid,scoreboard}. Everything except health and the
-auth pair is gated.
+fixture-grid,matchup,injury-watch,schedule-grid,scoreboard}. Everything except
+health and the auth pair is gated.
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ from fantasy_gm.config import Config
 from fantasy_gm.data.store import Store
 from fantasy_gm.webtools import (
     fixture_grid_payload,
+    injury_watch_payload,
     matchup_payload,
     schedule_grid_payload,
     scoreboard_matrix_payload,
@@ -398,6 +399,14 @@ def tool_matchup(request: Request) -> JSONResponse:
 def tool_teams(request: Request) -> JSONResponse:
     return _tool_payload(
         request, lambda store, settings: teams_payload(store, settings.league_id))
+
+
+@app.get("/api/tools/injury-watch")
+def tool_injury_watch(request: Request) -> JSONResponse:
+    def build(store: Store, settings: Settings):
+        return injury_watch_payload(store, settings.league_id, snapshot_as_of(store))
+
+    return _tool_payload(request, build)
 
 
 @app.get("/api/tools/schedule-grid")

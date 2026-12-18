@@ -107,7 +107,7 @@ def test_tools_deny_unsigned_and_unconfigured(snapshot, monkeypatch):
     client, _, _ = snapshot
     for path in ("/api/tools/wire-lines", "/api/tools/fixture-grid",
                  "/api/tools/matchup", "/api/tools/schedule-grid",
-                 "/api/tools/scoreboard"):
+                 "/api/tools/scoreboard", "/api/tools/injury-watch"):
         assert client.get(path).status_code == 401
 
     monkeypatch.delenv("SESSION_SECRET")  # deployment gap, not a login need → 503
@@ -157,6 +157,22 @@ def test_wire_lines_serves_the_payload(snapshot):
                          "rostered_count"}
     assert body["week"]["start"] <= body["as_of"] <= body["week"]["end"]
     assert body["slate"]["games"] >= 1
+
+
+def test_injury_watch_serves_the_payload(snapshot):
+    client, _league, _path = snapshot
+    client.cookies.set(api.SESSION_COOKIE, api.make_session("test-secret", "GUID-TIM"))
+    r = client.get("/api/tools/injury-watch")
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) >= {"as_of", "week", "n_rostered", "injuries", "changes",
+                         "usage_spikes"}
+    assert body["week"]["start"] <= body["as_of"] <= body["week"]["end"]
+    assert body["n_rostered"] == 20  # the synthetic league's full read
+    for row in body["injuries"]:
+        assert row["status"] != "ACTIVE"
+        assert set(row) >= {"player_id", "name", "nba_team", "status", "since",
+                            "note", "minutes", "games_left"}
 
 
 def test_login_redirect_carries_the_gate_inputs(snapshot, monkeypatch):
