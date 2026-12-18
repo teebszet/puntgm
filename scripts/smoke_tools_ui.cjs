@@ -14,7 +14,10 @@
  */
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
-const { JSDOM, VirtualConsole } = require("jsdom");
+// jsdom is not a repo dependency (one-time setup, see the header): resolve it
+// from the setup dir directly — NODE_PATH is flaky across node versions.
+const jsdomRoot = process.env.JSDOM_DIR || "/tmp/jsdom-smoke/node_modules";
+const { JSDOM, VirtualConsole } = require(path.join(jsdomRoot, "jsdom"));
 
 const ROOT = path.resolve(__dirname, "..");
 const html = readFileSync(path.join(ROOT, "site/dist/tools/index.html"), "utf8");
@@ -34,13 +37,17 @@ const dom = new JSDOM(html, {
     window.fetch = (p) => {
       const u = String(p);
       if (u.startsWith("/api/auth/me"))
-        return Promise.resolve(new Response(JSON.stringify({ signed_in: false }), { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify({ signed_in: true, guid: "GUID-TIM" }), { status: 200 }));
       if (u.startsWith("/api/tools/scoreboard")) {
         const m = u.match(/week=(\d+)/);
         const body = payloads[m ? m[1] : "live"];
         const status = body ? 200 : 400;
         return Promise.resolve(new Response(JSON.stringify(body || { error: "no such week" }), { status }));
       }
+      if (u.startsWith("/api/tools/wire-lines"))
+        return Promise.resolve(new Response(JSON.stringify(payloads["wire-lines"]), { status: 200 }));
+      if (u.startsWith("/api/tools/injury-watch"))
+        return Promise.resolve(new Response(JSON.stringify(payloads["injury-watch"]), { status: 200 }));
       return Promise.resolve(new Response("{}", { status: 401 }));
     };
   },
@@ -130,10 +137,53 @@ function checkTables(label) {
   assert(cards().every((c) => c.textContent.includes("Yahoo actuals")), "week 5 actuals chip");
   console.log("PASS week-5 view");
 
+  // Wire tab: the wire-lines board plus the reprised injury watch beneath it —
+  // the retired daily digests' injuries + usage content, now a section of the tab.
+  window.document.querySelector('button[data-tab="wire"]').click();
+  await waitFor(() => {
+    const wire = window.document.getElementById("wire");
+    return [...wire.querySelectorAll("p.meta")].some((m) =>
+      m.textContent.includes("Injuries & likely usage changes"));
+  }, "injury-watch section");
+  {
+    const d = payloads["injury-watch"];
+    const wire = window.document.getElementById("wire");
+    const tableByHeader = (needle) => [...wire.querySelectorAll("table")]
+      .find((t) => t.querySelector("thead").textContent.includes(needle));
+    const injT = tableByHeader("Reason");
+    const chgT = tableByHeader("Change");
+    const spkT = tableByHeader("Watch");
+    if (d.injuries.length) {
+      assert(injT, "injuries table rendered");
+      assert(injT.querySelectorAll("tbody tr").length === d.injuries.length,
+        `injuries rows match payload (${d.injuries.length})`);
+      const first = injT.querySelector("tbody tr");
+      assert(first.textContent.includes(d.injuries[0].name),
+        "severity-first order: the payload's first injury leads the table");
+      assert(first.textContent.includes("OUT"), "an OUT chip rides the first row");
+    }
+    if (d.changes.length) {
+      assert(chgT, "changes table rendered");
+      assert(chgT.querySelectorAll("tbody tr").length === d.changes.length,
+        `changes rows match payload (${d.changes.length})`);
+    }
+    if (d.usage_spikes.length) {
+      assert(spkT, "usage-spike table rendered");
+      assert(spkT.querySelectorAll("tbody tr").length === d.usage_spikes.length,
+        `spike rows match payload (${d.usage_spikes.length})`);
+      assert(wire.textContent.includes("Watch list, not a projection"),
+        "the caveat rides the section");
+    }
+    assert(wire.textContent.includes(`${String(d.n_rostered)} rostered players read`),
+      "the meta line carries the rostered count");
+    console.log(`PASS wire tab (injuries ${d.injuries.length}, changes ${d.changes.length},`
+      + ` spikes ${d.usage_spikes.length})`);
+  }
+
   if (errors.length) {
     console.log("PAGE ERRORS:", errors);
     process.exit(1);
   }
-  console.log("SMOKE OK: zero page errors across all three renders");
+  console.log("SMOKE OK: zero page errors across all four renders");
   process.exit(0);
 })().catch((e) => { console.error("SMOKE FAILED:", e.message); process.exit(1); });

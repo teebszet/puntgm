@@ -12,6 +12,17 @@ retired 2026-11-24 in favor of this surface.
   blk > 2 — strictly), with his full line, usage-table minutes, and games left
   (OUT → 0). Players who landed exactly on a threshold are listed as near-misses.
   Ties order pts, reb, ast, stl, blk descending, then player_id.
+- **Injury watch** (`/api/tools/injury-watch`) — the section under the wire
+  (waiver) tab reprising what the retired daily digests carried on injuries and
+  likely usage changes: every rostered player whose designation is not ACTIVE
+  (severity-first: OUT, then QUESTIONABLE, then freshest, then the biggest
+  minutes pool; an OUT designation reads 0 games left), the fresh status
+  transitions of the last 7 days (the digest's refresh-log lines, persisted),
+  and the usage-spike watch — `engine.signals.injury_usage_spikes` verbatim, so
+  the page shows exactly what the digest showed: fresh OUT designations on
+  rostered players, candidates = same-position teammates who are not OUT,
+  ranked by current minutes (the next man up). Watch list, not a projection:
+  the engine does not re-price a teammate's projection when a teammate goes out.
 - **Fixture grid** (`/api/tools/fixture-grid`) — a 14-day team×team grid of
   defensive favorability: volume-weighted allowed rates per category
   (previous-season fallback under 5 team-games), direction-aware favorability
