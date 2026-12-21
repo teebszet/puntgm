@@ -173,7 +173,24 @@ function checkTables(label) {
         `spike rows match payload (${d.usage_spikes.length})`);
       assert(wire.textContent.includes("Watch list, not a projection"),
         "the caveat rides the section");
+      const midChip = spkT.querySelector(".chip.mid");
+      assert(midChip, "the usage table's status chip renders at the cell's font size (mid class)");
+      const firstCand = d.usage_spikes[0].candidates[0];
+      assert(firstCand && "backs_injured" in firstCand && "depth_rel" in firstCand
+        && "depth_position" in firstCand,
+        "candidates carry the depth-chart fields (backs_injured, depth_rel, depth_position)");
+      assert("depth_basis" in d.usage_spikes[0], "each spike carries its ranking basis");
     }
+    // Section order (Tim, 2026-12-21): fresh changes → usage watch → full list.
+    {
+      const order = [chgT, spkT, injT].filter(Boolean);
+      assert(order.length >= 2, "at least two injury-watch tables rendered");
+      for (let i = 1; i < order.length; i++)
+        assert(order[i - 1].compareDocumentPosition(order[i]) & window.Node.DOCUMENT_POSITION_FOLLOWING,
+          "section order: fresh changes, usage watch, full injury list");
+    }
+    assert(payloads["injury-watch"].depth_chart !== undefined,
+      "the payload carries the depth-chart feed provenance");
     assert(wire.textContent.includes(`${String(d.n_rostered)} rostered players read`),
       "the meta line carries the rostered count");
     console.log(`PASS wire tab (injuries ${d.injuries.length}, changes ${d.changes.length},`

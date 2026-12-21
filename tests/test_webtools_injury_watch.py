@@ -10,9 +10,11 @@ the digest's, made deterministic:
   the games counter's convention), QUESTIONABLE reads his team's schedule;
 - changes = status transitions within ``changes_days`` (the digest's refresh-log
   "status: X OUT -> ACTIVE" lines, persisted), never a stale re-designation;
-- usage_spikes = ``injury_usage_spikes`` verbatim: fresh OUT (≤ 14 days) with
-  real recent minutes, same-position teammates ranked by current minutes, no
-  candidates → no row (the digest rendered only rows with candidates).
+- usage_spikes = ``injury_usage_spikes``: fresh OUT (≤ 14 days) with real recent
+  minutes, same-position teammates ranked who-actually-backs-whom on the Rotowire
+  depth chart (direct backup first, then charted depth) with the current-minutes
+  order inside every tier and everywhere the chart is silent, no candidates → no
+  row (the digest rendered only rows with candidates).
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from __future__ import annotations
 from fantasy_gm.data.simulate import simulate_league
 from fantasy_gm.data.store import Store
 from fantasy_gm.data.synthetic import seed_synthetic_season
-from fantasy_gm.models import Availability, PlayerPosition, UsageRole
+from fantasy_gm.models import Availability, PlayerGameLog, PlayerPosition, UsageRole
 from fantasy_gm.webtools import injury_watch_payload
 
 SEASON = "2025-26"
@@ -161,3 +163,148 @@ def test_usage_spikes_rank_the_next_man_up():
     subjects = [x["player_id"] for x in spikes]
     assert b["stale"] not in subjects and b["questionable"] not in subjects
     assert b["wire"] not in subjects
+
+
+# --- Rotowire depth-chart re-rank (Tim, 2026-12-21 "yes do it") ---------------
+
+def _seed_chart(store: Store, team: str,
+                rows: list[tuple[str, int, str, str] | tuple[str, int, str, str, str]]) -> None:
+    """(position, slot, player_id, name[, injury-flag]) rows for one team, as of AS_OF."""
+    store.save_depth_chart(
+        [{"team": team, "position": pos, "slot": slot, "player_id": pid,
+          "name": name, "injury": flag if len(row) > 4 else ""}
+         for row in rows
+         for pos, slot, pid, name, flag in [tuple(row) + ("",) * (5 - len(row))]],
+        known_from=AS_OF,
+    )
+
+
+def _chart_teammate(store: Store, team: str, minutes: float, n: int = 99) -> str:
+    """A fresh NBA teammate of the injured player with real recent minutes.
+
+    A brand-new id with exactly one log: player_universe's team comes from an
+    arbitrary row of the GROUP BY, so an existing two-team player would be
+    nondeterministic; one row pins him to ``team``. ``n`` distinguishes teammates
+    within one test.
+    """
+    pid = f"{team}-P{n}"
+    store.upsert_player_logs([PlayerGameLog(
+        game_id=f"{SEASON}-{pid}-1", season=SEASON, game_date=_SPIKE_DATES[0],
+        player_id=pid, player_name=f"{team} Teammate", team=team,
+        stats={"pts": 5.0, "reb": 2.0, "ast": 1.0, "stl": 0.5, "blk": 0.5,
+               "fg3m": 0.5, "tov": 1.0, "fg_pct": 0.45, "ft_pct": 0.75},
+    )])
+    store.add_usage_role([UsageRole(pid, d, minutes, 6.0, False, 4)
+                          for d in _SPIKE_DATES])
+    store.add_player_positions([PlayerPosition(pid, "F", "2025-10-21")])
+    return pid
+
+
+def test_depth_chart_save_and_asof():
+    store = Store(":memory:")
+    _seed_chart(store, "AAA", [("PF", 1, "AAA-P01", "One")])
+    assert len(store.depth_chart_asof(AS_OF)) == 1
+    # Whole-chart replace: a second fetch day wipes the first, and an as-of
+    # before the only fetch day honestly reads no chart (the fallback case).
+    _seed_chart(store, "AAA", [("PF", 1, "AAA-P02", "Two")])
+    rows = store.depth_chart_asof(AS_OF)
+    assert [r["player_id"] for r in rows] == ["AAA-P02"]
+    assert store.depth_chart_asof("2025-11-01") == []
+
+
+def test_usage_spikes_rank_who_actually_backs_whom():
+    b = _injury_board()
+    store, team = b["store"], _team_of(b["store"], b["injured"], AS_OF)
+    # A 10-minute teammate joins the pool. On minutes alone he ranks BEHIND the
+    # 18-minute candidate; the chart makes him the injured player's direct backup.
+    backup = _chart_teammate(store, team, 10.0)
+    _seed_chart(store, team, [
+        ("PF", 1, b["injured"], "Injured"),
+        ("PF", 2, backup, "Backup"),
+        ("PF", 3, b["candidate"], "Depth"),
+        ("PF", 4, "", "Unresolved name"),
+    ])
+    payload = injury_watch_payload(store, b["league_id"], AS_OF)
+    spikes = payload["usage_spikes"]
+    assert [s["player_id"] for s in spikes] == [b["injured"]]
+    s = spikes[0]
+    assert s["depth_basis"] == "chart"
+    # Direct backup first despite the fewer minutes; charted depth next — the
+    # minutes ranking alone would have led with the 18-minute candidate.
+    assert [c["player_id"] for c in s["candidates"]] == [backup, b["candidate"]]
+    backup_row = s["candidates"][0]
+    assert backup_row["backs_injured"] is True
+    assert backup_row["depth_position"] == "PF" and backup_row["depth_slot"] == 2
+    assert backup_row["depth_rel"] == 1
+    depth_row = s["candidates"][1]
+    assert depth_row["backs_injured"] is False
+    assert depth_row["depth_rel"] == 2
+    # The feed's provenance rides the payload for the page's coverage note.
+    assert payload["depth_chart"] == {"known_from": AS_OF, "teams": 1}
+
+
+def test_usage_spikes_rank_a_pinned_long_term_injury_from_the_column_head():
+    """Rotowire's long-term-injury layout: the flagged player pinned to the column's
+    bottom, the live rotation holding slots 1-5 — his minutes flow from the top, so
+    distances count from the column head and NOBODY is a "direct backup" by slot."""
+    b = _injury_board()
+    store, team = b["store"], _team_of(b["store"], b["injured"], AS_OF)
+    high = _chart_teammate(store, team, 30.0, n=91)   # new starter, no room (gap filter drops him)
+    backup = _chart_teammate(store, team, 10.0, n=92)
+    depth = _chart_teammate(store, team, 12.0, n=93)
+    _seed_chart(store, team, [
+        ("PF", 1, high, "NewStarter"),
+        ("PF", 2, backup, "Backup"),
+        ("PF", 3, depth, "Depth"),
+        ("PF", 6, b["injured"], "Injured", "Out"),   # pinned: nothing live below slot 6
+    ])
+    s = injury_watch_payload(store, b["league_id"], AS_OF)["usage_spikes"][0]
+    assert s["depth_basis"] == "chart"
+    # Chart distance beats minutes: backup (d2) leads depth (d3) despite fewer
+    # minutes; the uncharted fixture candidate keeps the minutes tier behind them.
+    assert [c["player_id"] for c in s["candidates"]] == [backup, depth, b["candidate"]]
+    assert [c["depth_rel"] for c in s["candidates"]] == [2, 3, None]
+    assert [c["backs_injured"] for c in s["candidates"]] == [False, False, False]
+    assert [c["depth_position"] for c in s["candidates"]] == ["PF", "PF", None]
+
+
+def test_usage_spikes_rank_a_fresh_flag_backup_mid_column():
+    """Rotowire's fresh-injury layout: the flagged player stays at his slot and the
+    next live player shifts into it — players charted ABOVE him never lead, however
+    many minutes they carry."""
+    b = _injury_board()
+    store, team = b["store"], _team_of(b["store"], b["injured"], AS_OF)
+    ahead = _chart_teammate(store, team, 12.0, n=91)
+    backup = _chart_teammate(store, team, 10.0, n=92)
+    _seed_chart(store, team, [
+        ("PF", 1, ahead, "Ahead"),
+        ("PF", 2, b["injured"], "Injured", "Out"),
+        ("PF", 3, backup, "Backup"),
+    ])
+    s = injury_watch_payload(store, b["league_id"], AS_OF)["usage_spikes"][0]
+    assert s["depth_basis"] == "chart"
+    # The direct backup first despite the fewer minutes; the fixture candidate and
+    # the player charted above keep the minutes tier (18 min then 12 min).
+    assert [c["player_id"] for c in s["candidates"]] == [backup, b["candidate"], ahead]
+    backup_row, fixture_row, ahead_row = s["candidates"]
+    assert backup_row["backs_injured"] is True and backup_row["depth_rel"] == 1
+    assert backup_row["depth_position"] == "PF" and backup_row["depth_slot"] == 3
+    assert fixture_row["backs_injured"] is False and fixture_row["depth_rel"] is None
+    # Charted above him: fields carry the column, but he is not behind — the page
+    # renders no depth tag for him and the minutes tier keeps his order.
+    assert ahead_row["backs_injured"] is False and ahead_row["depth_rel"] == 0
+    assert ahead_row["depth_position"] == "PF" and ahead_row["depth_slot"] == 1
+
+
+def test_usage_spikes_fall_back_when_the_chart_is_silent():
+    b = _injury_board()
+    payload = injury_watch_payload(b["store"], b["league_id"], AS_OF)
+    s = payload["usage_spikes"][0]
+    # No feed yet (or a paywalled team): the established minutes order, chart
+    # fields empty, basis minutes — the page's caveat explains the ranking.
+    assert [c["player_id"] for c in s["candidates"]] == [b["candidate"]]
+    assert s["depth_basis"] == "minutes"
+    for c in s["candidates"]:
+        assert c["backs_injured"] is False
+        assert c["depth_position"] is None and c["depth_slot"] is None
+    assert payload["depth_chart"] == {"known_from": None, "teams": 0}
