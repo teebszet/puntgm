@@ -119,8 +119,14 @@ def test_schedule_grid_and_scoreboard_serve(snapshot):
     client, _league, _path = snapshot
     client.cookies.set(api.SESSION_COOKIE, api.make_session("test-secret", "GUID-TIM"))
     body = client.get("/api/tools/schedule-grid").json()
-    assert set(body) >= {"as_of", "days", "dates", "league_games_by_date", "teams"}
+    assert set(body) >= {"as_of", "days", "dates", "league_games_by_date", "teams",
+                         "matchup_week", "league_week_games"}
     assert body["dates"][0] == body["as_of"]
+    assert body["matchup_week"] and body["matchup_week"]["kind"] in ("current", "next")
+    assert body["league_week_games"] == sum(
+        t["games_week"] for t in body["teams"]) // 2
+    for t in body["teams"]:
+        assert isinstance(t["games_week"], int) and isinstance(t["games_window"], int)
     body = client.get("/api/tools/scoreboard").json()
     assert body["status"] == "live", "the seeded league has an active week"
     assert set(body) >= {"as_of", "week", "weeks", "teams", "pairs", "cats"}

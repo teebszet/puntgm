@@ -18,7 +18,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fantasy_gm.config import Config
 from fantasy_gm.data.store import Store
-from fantasy_gm.webtools import injury_watch_payload, scoreboard_matrix_payload, wire_lines_payload
+from fantasy_gm.webtools import (
+    injury_watch_payload,
+    schedule_grid_payload,
+    scoreboard_matrix_payload,
+    wire_lines_payload,
+)
 
 STORE = Path(__file__).resolve().parent.parent / "api" / "store" / "snapshot.sqlite"
 LEAGUE = "yahoo-478.l.25733"
@@ -39,11 +44,15 @@ def main() -> int:
     # the same dump so the ui smoke renders the whole tab, not just the scoreboard.
     out["wire-lines"] = wire_lines_payload(store, LEAGUE, as_of)
     out["injury-watch"] = injury_watch_payload(store, LEAGUE, as_of)
+    # The schedule tab's payload rides the same dump (the ui smoke renders it too).
+    out["schedule-grid"] = schedule_grid_payload(store, as_of, league_id=LEAGUE)
     out_path.write_text(json.dumps(out))
-    weeks = sorted(int(k) for k in out if k not in ("live", "wire-lines", "injury-watch"))
+    weeks = sorted(int(k) for k in out
+                   if k not in ("live", "wire-lines", "injury-watch", "schedule-grid"))
     print(f"wrote {out_path}: as_of={as_of} weeks={weeks} "
           f"injuries={len(out['injury-watch']['injuries'])} "
-          f"spikes={len(out['injury-watch']['usage_spikes'])}")
+          f"spikes={len(out['injury-watch']['usage_spikes'])} "
+          f"schedule_week={out['schedule-grid']['matchup_week']}")
     return 0
 
 

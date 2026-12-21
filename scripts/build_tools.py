@@ -313,23 +313,31 @@ async function loadSchedule() {
     const color = f => f == null ? 'transparent'
       : f > 1.06 ? '#1f6f45' : f > 1.02 ? '#1d5c38'
       : f < 0.94 ? '#a83a44' : f < 0.98 ? '#6e2a30' : '#313b47';
-    const head = `<tr><th class="l stick">Team</th><th class="stick">G</th>` +
-      d.dates.map(dt => `<th>${esc(dt.slice(5))}<br><span style="opacity:.55">${wdOf(dt)}</span></th>`).join('') + '</tr>';
+    const win = d.matchup_week
+      ? `matchup week ${d.matchup_week.week} `
+        + `(${esc(d.matchup_week.start.slice(5))}–${esc(d.matchup_week.end.slice(5))}`
+        + `${d.matchup_week.kind === 'next' ? ', next' : ', current'})`
+      : 'no matchup week in the store';
+    const head = `<tr><th class="l stick">Team</th><th>G</th>` +
+      d.dates.map(dt => `<th>${esc(dt.slice(5))}<br><span style="opacity:.55">${wdOf(dt)}</span></th>`).join('') +
+      `<th>${d.days}d</th></tr>`;
     const lg = `<tr><td class="l stick" style="color:var(--mut)"># games</td>` +
-      `<td class="stick" style="color:var(--mut)">${d.league_games_by_date.reduce((a, b) => a + b, 0)}</td>` +
-      d.dates.map((dt, i) => `<td style="color:var(--mut)">${d.league_games_by_date[i]}</td>`).join('') + '</tr>';
+      `<td style="color:var(--mut)">${dash(d.league_week_games)}</td>` +
+      d.dates.map((dt, i) => `<td style="color:var(--mut)">${d.league_games_by_date[i]}</td>`).join('') +
+      `<td style="color:var(--mut)">${d.league_games_by_date.reduce((a, b) => a + b, 0)}</td></tr>`;
     const rows = d.teams.map(t => `<tr>
-      <td class="l stick">${esc(t.team)}</td><td class="stick"><b>${t.games}</b></td>
+      <td class="l stick">${esc(t.team)}</td><td><b>${dash(t.games_week)}</b></td>
       ${d.dates.map(dt => {
         const c = t.cells[dt];
         if (!c) return '<td style="color:var(--mut)">·</td>';
         const tip = Object.entries(c.favor_by_cat).map(([k, v]) => k + ' ×' + v).join(' · ');
         return `<td title="${esc(tip || 'no defense data for this opponent yet')}"
                      style="background:${color(c.favor)}">${c.is_home ? 'vs ' : '@'}${esc(c.opponent)}</td>`;
-      }).join('')}</tr>`).join('');
+      }).join('')}<td><b>${t.games_window}</b></td></tr>`).join('');
     el.innerHTML = `
-      <p class="meta">NBA teams × next ${d.days} days from ${esc(d.as_of)}. Cell tint =
-        opponent-defense favorability averaged across all cats (hover = per-cat ×);
+      <p class="meta">NBA teams × next ${d.days} days from ${esc(d.as_of)}. G = games left in ${win}
+        — the current week on a Mon–Fri look, the next one on Sat/Sun; ${d.days}d = the window total.
+        Cell tint = opponent-defense favorability averaged across all cats (hover = per-cat ×);
         green = soft defense, red = stingy. First row: league slate per day.</p>
       <div class="tscroll" style="max-height:72vh">
       <table><thead>${head}</thead><tbody>${lg}${rows}</tbody></table></div>

@@ -48,6 +48,8 @@ const dom = new JSDOM(html, {
         return Promise.resolve(new Response(JSON.stringify(payloads["wire-lines"]), { status: 200 }));
       if (u.startsWith("/api/tools/injury-watch"))
         return Promise.resolve(new Response(JSON.stringify(payloads["injury-watch"]), { status: 200 }));
+      if (u.startsWith("/api/tools/schedule-grid"))
+        return Promise.resolve(new Response(JSON.stringify(payloads["schedule-grid"]), { status: 200 }));
       return Promise.resolve(new Response("{}", { status: 401 }));
     };
   },
@@ -197,10 +199,43 @@ function checkTables(label) {
       + ` spikes ${d.usage_spikes.length})`);
   }
 
+  // Schedule grid (Tim, 2026-12-21): the team column is the sticky one — not G —
+  // G prices the matchup week (current Mon–Fri, next Sat/Sun), and the sliding
+  // window's total is the last column.
+  window.document.querySelector('button[data-tab="schedule"]').click();
+  await waitFor(() => $$("#schedule table").length === 1, "schedule grid rendered");
+  {
+    const d = payloads["schedule-grid"];
+    const head = $$("#schedule thead th");
+    assert(head.length === 2 + d.dates.length + 1, "Team|G|dates|window header");
+    assert(head[0].classList.contains("stick"), "team header sticky");
+    assert(!head[1].classList.contains("stick"), "G header not sticky");
+    const rows = $$("#schedule tbody tr");
+    assert(rows.length === d.teams.length + 1, "league row + one row per team");
+    const league = rows[0].querySelectorAll("td");
+    assert(league[0].classList.contains("stick"), "league team cell sticky");
+    assert(!league[1].classList.contains("stick"), "league G cell not sticky");
+    assert(league[1].textContent === String(d.league_week_games), "league G = week games");
+    assert(league[league.length - 1].textContent ===
+      String(d.league_games_by_date.reduce((a, b) => a + b, 0)), "league last = window total");
+    for (let i = 0; i < d.teams.length; i++) {
+      const tds = rows[i + 1].querySelectorAll("td");
+      const sticks = [...tds].filter((td) => td.classList.contains("stick"));
+      assert(sticks.length === 1 && sticks[0] === tds[0],
+        `${d.teams[i].team}: only the team name sticks`);
+      assert(tds[1].textContent === String(d.teams[i].games_week),
+        "G = games left in the matchup week");
+      assert(tds[tds.length - 1].textContent === String(d.teams[i].games_window),
+        "last column = window total");
+    }
+    console.log(`PASS schedule grid (${d.teams.length} teams, week `
+      + (d.matchup_week ? `${d.matchup_week.week} ${d.matchup_week.kind}` : "none") + ")");
+  }
+
   if (errors.length) {
     console.log("PAGE ERRORS:", errors);
     process.exit(1);
   }
-  console.log("SMOKE OK: zero page errors across all four renders");
+  console.log("SMOKE OK: zero page errors across all five renders");
   process.exit(0);
 })().catch((e) => { console.error("SMOKE FAILED:", e.message); process.exit(1); });

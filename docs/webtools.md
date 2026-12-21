@@ -35,7 +35,14 @@ retired 2026-11-24 in favor of this surface.
   next-14-days matrix: one cell per scheduled game (`vs`/`@` + opponent),
   tinted by opponent-defense favorability averaged across all categories
   (per-category ×values in the hover), with a league slate-per-day row. Built
-  from the same defense model and schedule dedupe as the fixture grid.
+  from the same defense model and schedule dedupe as the fixture grid. The
+  team-name column is the sticky one (Tim, 2026-12-21) and the G column prices
+  the matchup week, not the window: the games REMAINING in the live week on a
+  Mon–Fri look, in the next week on a Sat/Sun look (spans from the healed store
+  calendar, so re-spanned weeks price correctly; counted from the grid's own
+  deduped cells, so the column always agrees with the cells beside it), with
+  the 14-day sliding-window total as the last column and the league row's G
+  halving the team-games total back to games.
 - **Scoreboard** (`/api/tools/scoreboard`, `?week=N`) — per-team weekly tables
   (Tim, 2026-11-30 spec): two selects — a **week** renders 12 tables (one per
   team, the signed-in team's first) and a **team** renders one table per week
