@@ -58,6 +58,9 @@ PAGE = r"""<!doctype html>
   .chip.out { background:#2d1518; color:var(--bad); }
   .chip.il  { background:#2a2113; color:var(--warn); }
   .chip.q   { background:#2a2113; color:var(--warn); }
+  /* A chip sitting mid-sentence inherits the cell's font size — at the badge
+     size it read smaller than the text around it (Tim, 2026-12-21). */
+  .chip.mid { font-size: inherit; }
   .bar { position:relative; height:8px; background:#232c38; border-radius:4px;
          min-width:90px; }
   .bar i { position:absolute; inset:0 auto 0 0; border-radius:4px; background:var(--link); }
@@ -183,6 +186,7 @@ async function loadWire() {
 async function loadInjuryWatch(el) {
   const d = await api('/api/tools/injury-watch');
   const chip = s => `<span class="chip ${s === 'OUT' ? 'out' : 'q'}">${esc(s)}</span>`;
+  const chipMid = s => `<span class="chip mid ${s === 'OUT' ? 'out' : 'q'}">${esc(s)}</span>`;
   const wk = d.week ? d.week.start + ' → ' + d.week.end : 'n/a';
   const inj = d.injuries.map(r => `<tr>
     <td class="l">${esc(r.name)}</td><td>${esc(r.nba_team || '')}</td>
@@ -194,21 +198,23 @@ async function loadInjuryWatch(el) {
     <td class="l">${esc(r.name)}</td><td>${esc(r.nba_team || '')}</td>
     <td class="l">${chip(r.from_status)} → ${chip(r.to_status)}</td>
     <td>${esc(r.date)}</td></tr>`).join('');
+  const depthTag = c => c.depth_position == null ? '' :
+    (c.backs_injured ? ` · direct backup at ${esc(c.depth_position)}`
+      : (c.depth_rel >= 2 ? ` · +${esc(c.depth_rel)} depth at ${esc(c.depth_position)}` : ''));
   const spk = d.usage_spikes.map(s => `<tr>
-    <td class="l"><b>${esc(s.name)}</b> (${esc(s.nba_team)}, ${chip(s.status)})
+    <td class="l"><b>${esc(s.name)}</b> (${esc(s.nba_team)}, ${chipMid(s.status)})
       was ${esc(s.minutes.toFixed(1))} min/gm</td>
     <td class="l">${s.candidates.map(c => `<b>${esc(c.name)}</b>
       (${esc(c.position)}, ${esc(c.minutes_per_game.toFixed(1))} min/gm,
-      ${c.is_starter ? 'starter' : 'bench'}, +${esc(c.minutes_gap.toFixed(1))} min room)`).join('; ')}</td></tr>`).join('');
+      ${c.is_starter ? 'starter' : 'bench'}, +${esc(c.minutes_gap.toFixed(1))} min room${depthTag(c)})`).join('; ')}</td></tr>`).join('');
+  const chartNote = d.depth_chart && d.depth_chart.known_from
+    ? ` · Rotowire chart covers ${esc(String(d.depth_chart.teams))}/30 teams` : '';
   el.insertAdjacentHTML('beforeend', `
     <p class="meta" style="margin-top:22px">Injuries &amp; likely usage changes —
       the retired daily digests' injury + usage-spike content, reprised:
+      fresh changes first, then the usage watch, then the full designation list ·
       ${esc(String(d.n_rostered))} rostered players read, ${esc(String(d.injuries.length))}
-      carry a designation (OUT first, then newest) · week ${esc(wk)} · basis ${esc(d.as_of)}</p>
-    ${inj ? `<div class="tscroll"><table><thead><tr><th class="l">Player</th><th>NBA</th>
-      <th>Status</th><th>Since</th><th>min/gm</th><th>gm left</th><th class="l">Reason</th></tr></thead>
-      <tbody>${inj}</tbody></table></div>`
-      : '<p class="foot">Every rostered player is ACTIVE.</p>'}
+      carry a designation (OUT first, then newest) · week ${esc(wk)} · basis ${esc(d.as_of)}${chartNote}</p>
     ${chg ? `<p class="meta">Fresh status changes (last 7 days):</p>
       <div class="tscroll"><table><thead><tr><th class="l">Player</th><th>NBA</th>
       <th class="l">Change</th><th>Date</th></tr></thead><tbody>${chg}</tbody></table></div>` : ''}
@@ -217,7 +223,14 @@ async function loadInjuryWatch(el) {
       <th class="l">Watch</th></tr></thead><tbody>${spk}</tbody></table></div>
       <p class="foot">Watch list, not a projection: the engine does not yet re-price a
       teammate's projection when a teammate goes out — candidates are his same-position
-      teammates who are not OUT themselves, ranked by current minutes (the next man up).</p>` : ''}`);
+      teammates who are not OUT themselves. Ranking: Rotowire's depth chart where it has
+      the team (his direct backup first, then charted depth), current minutes everywhere
+      the chart is silent.</p>` : ''}
+    ${inj ? `<p class="meta">Full injury list:</p>
+      <div class="tscroll"><table><thead><tr><th class="l">Player</th><th>NBA</th>
+      <th>Status</th><th>Since</th><th>min/gm</th><th>gm left</th><th class="l">Reason</th></tr></thead>
+      <tbody>${inj}</tbody></table></div>`
+      : '<p class="foot">Every rostered player is ACTIVE.</p>'}`);
 }
 
 /* ---- matchup --------------------------------------------------------- */
