@@ -412,7 +412,8 @@ def tool_injury_watch(request: Request) -> JSONResponse:
 @app.get("/api/tools/schedule-grid")
 def tool_schedule_grid(request: Request) -> JSONResponse:
     def build(store: Store, settings: Settings):
-        return schedule_grid_payload(store, snapshot_as_of(store))
+        return schedule_grid_payload(store, snapshot_as_of(store),
+                                     league_id=settings.league_id)
 
     return _tool_payload(request, build)
 
