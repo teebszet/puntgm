@@ -116,3 +116,154 @@ def test_league_today_is_the_store_et_date():
     # 20:30Z on 12-21 is still 12-21 in ET; 03:30Z on 12-22 is still 12-21 there.
     assert mod.league_today(dt.datetime(2026, 12, 21, 20, 30, tzinfo=dt.timezone.utc)) == "2026-12-21"
     assert mod.league_today(dt.datetime(2026, 12, 22, 3, 30, tzinfo=dt.timezone.utc)) == "2026-12-21"
+
+
+# --- nbadepthcharts.com source (2026-12-23) --------------------------------
+
+_NDC = Path(__file__).parent / "fixtures" / "nbadepthcharts_20261223.html"
+
+
+def _ndc_card(table_html: str, code: str = "atl") -> str:
+    """A minimal one-card page: real header/subhead shape, arbitrary body rows."""
+    return (
+        f'<div class="team-card" id="team-{code}">'
+        f'<div class="team-header"><span class="th-name">'
+        f'<img class="team-logo" src="https://a.espncdn.com/i/teamlogos/nba/500/{code}.png">'
+        f'Team</span></div>'
+        f'<div class="dc-table-wrapper"><table class="dc-table">'
+        f'<tr><th colspan="4">Starters</th><th colspan="4">2nd String</th>'
+        f'<th colspan="4">3rd String</th><th colspan="4">Other</th></tr>'
+        f'<tr class="dc-subhead"><th>Pos</th><th>Player</th><th>MPG</th><th>GP</th>'
+        f'<th>Pos</th><th>Player</th><th>MPG</th><th>GP</th>'
+        f'<th>Pos</th><th>Player</th><th>MPG</th><th>GP</th>'
+        f'<th>Pos</th><th>Player</th><th>MPG</th><th>GP</th></tr>'
+        f'{table_html}'
+        f'</table></div></div>'
+    )
+
+
+def test_parse_nbadepth_chains_flags_and_slots():
+    raw = _NDC.read_text()
+    parsed = mod.parse_nbadepth_charts(_NDC.read_text(), expected_teams=2)
+    assert set(parsed) == {"ATL", "BOS"}
+    assert all(block == {"paywalled": False, "columns": block["columns"]}
+               for block in parsed.values())
+    atl = parsed["ATL"]["columns"]
+    # tier-major chain = the live rotation: starter, 2nd string, ..., and the
+    # long-term injured sit IN PLACE, not pinned to the column bottom.
+    assert [nm for _, nm, _ in atl["C"]] == [
+        "Onyeka Okongwu", "Jock Landale", "Zuby Ejiofor",
+        "Mouhamed Gueye", "Henri Veesaar", "Rafael Castro"]
+    assert atl["C"][3] == ("", "Mouhamed Gueye", "Out")   # the injured red
+    assert atl["C"][4] == ("", "Henri Veesaar", "OFS")    # struck-through long-term
+    assert ("", "Asa Newell", "OFS") in atl["PF"]         # strike wins over the injured red
+    # the (52)-style draft-num suffix never joins a name
+    assert all("(" not in nm for _, nm, _ in atl["C"])
+    # BOS: day-to-day class → Ques; the OPEN roster-slot placeholder is no player;
+    # the NOTABLE-FAs footnote (Paul George) below the table is not a chart row.
+    bos = parsed["BOS"]["columns"]
+    assert bos["C"][0] == ("", "Neemias Queta", "Ques")
+    every_name = [nm for block in parsed.values()
+                  for col in block["columns"].values() for _, nm, _ in col]
+    assert all(not nm.upper().startswith("OPEN") for nm in every_name)
+    # Paul George is charted once (an SF/SG cell → one row per chain); the
+    # footnote that names him again below the table never becomes a row.
+    assert raw.count('<span class="dc-name" style="color: blue;">Paul George</span>') == 1
+    assert every_name.count("Paul George") == 2
+
+
+def test_parse_nbadepth_unescapes_entities():
+    frag = _NDC.read_text().replace(
+        '<span class="dc-name">Jock Landale</span>',
+        '<span class="dc-name">Kel&#x27;el Ware</span>')
+    parsed = mod.parse_nbadepth_charts(frag, expected_teams=2)
+    assert ("", "Kel'el Ware", "") in parsed["ATL"]["columns"]["C"]
+
+
+def test_parse_nbadepth_fails_loud_on_shape_change():
+    import pytest
+
+    raw = _NDC.read_text()
+    with pytest.raises(RuntimeError, match="expected 30 team cards, found 2"):
+        mod.parse_nbadepth_charts(raw)                     # the fixture is not the live page
+    with pytest.raises(RuntimeError, match="expected 3 team cards, found 2"):
+        mod.parse_nbadepth_charts(raw, expected_teams=3)
+    with pytest.raises(RuntimeError, match="unexpected tier headings"):
+        mod.parse_nbadepth_charts(raw.replace("2nd String", "Bench"), expected_teams=2)
+    with pytest.raises(RuntimeError, match="no depth-chart table"):
+        mod.parse_nbadepth_charts(raw.replace('<table class="dc-table">', "<table>"),
+                                  expected_teams=2)
+    with pytest.raises(RuntimeError, match="unknown position token 'C/QQ'"):
+        mod.parse_nbadepth_charts(raw.replace('<td class="dc-pos">PF/C</td>',
+                                              '<td class="dc-pos">C/QQ</td>'),
+                                  expected_teams=2)
+    with pytest.raises(RuntimeError, match="do not chunk by four"):
+        mod.parse_nbadepth_charts(raw.replace('<td class="dc-pgroup-mpg">30.7</td>', ""),
+                                  expected_teams=2)
+    with pytest.raises(RuntimeError, match="without a dc-name span"):
+        mod.parse_nbadepth_charts(raw.replace('<span class="dc-name">Jock Landale</span>',
+                                              '<span class="dc-other">Jock Landale</span>'),
+                                  expected_teams=2)
+
+
+def test_parse_nbadepth_jammed_position_token_is_data():
+    # 'SF/SGPF' is a site typo for SF/SG/PF (seen 2026-12-23): known codes
+    # decompose deterministically, so the cell joins all three chains.
+    parsed = mod.parse_nbadepth_charts(
+        _NDC.read_text().replace('<td class="dc-pos">PF/C</td>',
+                                 '<td class="dc-pos">SF/SGPF</td>'),
+        expected_teams=2)
+    atl_sg = [nm for _, nm, _ in parsed["ATL"]["columns"]["SG"]]
+    atl_sf = [nm for _, nm, _ in parsed["ATL"]["columns"]["SF"]]
+    assert "Zuby Ejiofor" in atl_sg and "Zuby Ejiofor" in atl_sf
+    assert "Zuby Ejiofor" not in [nm for _, nm, _ in parsed["ATL"]["columns"]["C"]]
+
+
+def test_parse_nbadepth_fails_on_empty_chain_and_duplicate():
+    import pytest
+
+    one_tier = _ndc_card(
+        '<tr><td class="dc-pos">C</td><td class="dc-pgroup-name">'
+        '<span class="dc-name">Zach Collins</span></td>'
+        '<td class="dc-pgroup-mpg">11.0</td><td class="dc-pgroup-gp">17</td>'
+        '<td class="dc-pos"></td><td class="dc-pgroup-name dc-empty" colspan="3">--</td>'
+        '<td class="dc-pos"></td><td class="dc-pgroup-name dc-empty" colspan="3">--</td>'
+        '<td class="dc-pos"></td><td class="dc-pgroup-name dc-empty" colspan="3">--</td>'
+        '</tr>')
+    with pytest.raises(RuntimeError, match="position PG charted empty"):
+        mod.parse_nbadepth_charts(one_tier, expected_teams=1)
+
+    dup = _ndc_card(
+        '<tr><td class="dc-pos">PG</td><td class="dc-pgroup-name">'
+        '<span class="dc-name">Dyson Daniels</span></td>'
+        '<td class="dc-pgroup-mpg">32.4</td><td class="dc-pgroup-gp">28</td>'
+        '<td class="dc-pos">SG</td><td class="dc-pgroup-name">'
+        '<span class="dc-name">Zach Collins</span></td>'
+        '<td class="dc-pgroup-mpg">9.0</td><td class="dc-pgroup-gp">17</td>'
+        '<td class="dc-pos">SF</td><td class="dc-pgroup-name">'
+        '<span class="dc-name">Dorian Finney-Smith</span></td>'
+        '<td class="dc-pgroup-mpg">4.0</td><td class="dc-pgroup-gp">8</td>'
+        '<td class="dc-pos"></td><td class="dc-pgroup-name dc-empty" colspan="3">--</td>'
+        '</tr>'
+        '<tr><td class="dc-pos">C/PF</td><td class="dc-pgroup-name">'
+        '<span class="dc-name">Zach Collins</span></td>'
+        '<td class="dc-pgroup-mpg">11.0</td><td class="dc-pgroup-gp">17</td>'
+        '<td class="dc-pos">C</td><td class="dc-pgroup-name">'
+        '<span class="dc-name">Zach Collins</span></td>'
+        '<td class="dc-pgroup-mpg">9.0</td><td class="dc-pgroup-gp">17</td>'
+        '<td class="dc-pos"></td><td class="dc-pgroup-name dc-empty" colspan="3">--</td>'
+        '<td class="dc-pos"></td><td class="dc-pgroup-name dc-empty" colspan="3">--</td>'
+        '</tr>')
+    with pytest.raises(RuntimeError, match="charted twice in one chain"):
+        mod.parse_nbadepth_charts(dup, expected_teams=1)
+
+
+def test_resolve_rows_carries_the_source():
+    parsed = mod.parse_nbadepth_charts(_NDC.read_text(), expected_teams=2)
+    index = {"onyeka okongwu": ["nba-1"], "mouhamed gueye": ["nba-2", "nba-2b"]}
+    rows = mod.resolve_rows(parsed, index, known_from="2026-12-23",
+                            source="nbadepthcharts")
+    assert rows and all(r["source"] == "nbadepthcharts" for r in rows)
+    assert all(r["player_id"] == "" for r in rows if r["name"] == "Mouhamed Gueye")
+    okongwu = next(r for r in rows if r["name"] == "Onyeka Okongwu")
+    assert okongwu["player_id"] == "nba-1" and okongwu["team"] == "ATL"

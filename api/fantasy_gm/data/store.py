@@ -220,6 +220,29 @@ CREATE TABLE IF NOT EXISTS adp (
 );
 CREATE INDEX IF NOT EXISTS ix_adp_season ON adp(season, known_from);
 
+-- Rotowire's published NBA depth charts, parsed to ordered slots per position
+-- column (PG/SG/SF/PF/C; slot 1 = the starter). The "who actually backs whom"
+-- read behind the injury watch's usage re-rank. The whole chart is replaced on
+-- every fetch (one known_from day is the entire table), so a read is the newest
+-- fetch on/before the as-of — earlier as-ofs read nothing and fall back, which
+-- is honest: the chart did not exist for them. Names resolve to store player
+-- ids only on an exact normalised-name match (player_crosswalk's never-guess
+-- rule); unresolved rows keep the Rotowire name and an empty player_id, and the
+-- engine treats them as uncharted. Teams Rotowire paywalls have no rows at all —
+-- their watches fall back to the minutes ranking per spike.
+CREATE TABLE IF NOT EXISTS depth_chart (
+    team        TEXT NOT NULL,
+    position    TEXT NOT NULL,
+    slot        INTEGER NOT NULL,
+    player_id   TEXT NOT NULL DEFAULT '',
+    name        TEXT NOT NULL,
+    injury      TEXT NOT NULL DEFAULT '',
+    known_from  TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'rotowire',
+    PRIMARY KEY (team, position, slot, known_from)
+);
+CREATE INDEX IF NOT EXISTS ix_depth_player ON depth_chart(player_id, known_from);
+
 -- Dated news events (injury designations, rotation notes, roster moves, wire items),
 -- matched to store players when the item names one. Same ingest discipline as
 -- availability: every row carries its source and the date the item is dated, and an
@@ -1495,6 +1518,38 @@ class Store:
             out[r["player_id"]] = PlayerPosition(r["player_id"], r["position"],
                                                  r["known_from"], r["source"])
         return out
+
+    def save_depth_chart(self, rows: Iterable[dict], known_from: str) -> int:
+        """Replace the depth-chart feed with one fetch day and return the row count.
+
+        The table holds exactly the newest fetch (whole-chart replace — see the
+        schema comment): a re-run converges to the same state, and an as-of read
+        older than ``known_from`` honestly reads no chart at all.
+        """
+        self.conn.execute("DELETE FROM depth_chart")
+        self.conn.executemany(
+            """INSERT INTO depth_chart(
+                   team, position, slot, player_id, name, injury, known_from, source)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            [(r["team"], r["position"], r["slot"], r["player_id"], r["name"],
+              r["injury"], known_from, r.get("source", "rotowire")) for r in rows],
+        )
+        self.conn.commit()
+        return self.conn.execute("SELECT COUNT(*) FROM depth_chart").fetchone()[0]
+
+    def depth_chart_asof(self, as_of: str) -> list[sqlite3.Row]:
+        """Every row of the newest fetch on/before ``as_of`` ([] when the feed
+        predates the as-of or is empty)."""
+        k = self.conn.execute(
+            "SELECT MAX(known_from) AS k FROM depth_chart WHERE known_from <= ?",
+            (as_of,),
+        ).fetchone()["k"]
+        if k is None:
+            return []
+        return self.conn.execute(
+            "SELECT * FROM depth_chart WHERE known_from = ? ORDER BY team, position, slot",
+            (k,),
+        ).fetchall()
 
     def add_transactions(self, records: Iterable[Transaction]) -> None:
         self.conn.executemany(

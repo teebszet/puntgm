@@ -148,9 +148,11 @@ def injury_watch_payload(
     chart_rows = store.depth_chart_asof(as_of)
     chart_known_from = None
     chart_teams: set[str] = set()
+    chart_sources: set[str] = set()
     for r in chart_rows:
         chart_known_from = r["known_from"]
         chart_teams.add(r["team"])
+        chart_sources.add(r["source"])
         col = chart.setdefault(r["team"], {}).setdefault(r["position"], [])
         col.append(ChartRow(r["slot"], r["player_id"], r["injury"]))
 
@@ -190,5 +192,6 @@ def injury_watch_payload(
         "injuries": injuries,
         "changes": changes,
         "usage_spikes": usage_spikes,
-        "depth_chart": {"known_from": chart_known_from, "teams": len(chart_teams)},
+        "depth_chart": {"known_from": chart_known_from, "teams": len(chart_teams),
+                        "source": sorted(chart_sources)[0] if chart_sources else None},
     }

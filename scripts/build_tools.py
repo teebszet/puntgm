@@ -202,13 +202,13 @@ async function loadInjuryWatch(el) {
     (c.backs_injured ? ` · direct backup at ${esc(c.depth_position)}`
       : (c.depth_rel >= 2 ? ` · +${esc(c.depth_rel)} depth at ${esc(c.depth_position)}` : ''));
   const spk = d.usage_spikes.map(s => `<tr>
-    <td class="l"><b>${esc(s.name)}</b> (${esc(s.nba_team)}, ${chipMid(s.status)})
+    <td class="l">${esc(s.name)} (${esc(s.nba_team)}, ${chipMid(s.status)})
       was ${esc(s.minutes.toFixed(1))} min/gm</td>
-    <td class="l">${s.candidates.map(c => `<b>${esc(c.name)}</b>
+    <td class="l">${s.candidates.map(c => `${esc(c.name)}
       (${esc(c.position)}, ${esc(c.minutes_per_game.toFixed(1))} min/gm,
       ${c.is_starter ? 'starter' : 'bench'}, +${esc(c.minutes_gap.toFixed(1))} min room${depthTag(c)})`).join('; ')}</td></tr>`).join('');
   const chartNote = d.depth_chart && d.depth_chart.known_from
-    ? ` · Rotowire chart covers ${esc(String(d.depth_chart.teams))}/30 teams` : '';
+    ? ` · depth chart ${esc(d.depth_chart.source || 'Rotowire')} covers ${esc(String(d.depth_chart.teams))}/30 teams` : '';
   el.insertAdjacentHTML('beforeend', `
     <p class="meta" style="margin-top:22px">Injuries &amp; likely usage changes —
       the retired daily digests' injury + usage-spike content, reprised:
@@ -223,7 +223,7 @@ async function loadInjuryWatch(el) {
       <th class="l">Watch</th></tr></thead><tbody>${spk}</tbody></table></div>
       <p class="foot">Watch list, not a projection: the engine does not yet re-price a
       teammate's projection when a teammate goes out — candidates are his same-position
-      teammates who are not OUT themselves. Ranking: Rotowire's depth chart where it has
+      teammates who are not OUT themselves. Ranking: the daily depth chart where it has
       the team (his direct backup first, then charted depth), current minutes everywhere
       the chart is silent.</p>` : ''}
     ${inj ? `<p class="meta">Full injury list:</p>

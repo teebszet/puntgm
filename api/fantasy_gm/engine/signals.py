@@ -16,6 +16,7 @@ from __future__ import annotations
 import statistics
 from dataclasses import dataclass
 from datetime import date
+from typing import NamedTuple
 
 from fantasy_gm.config import (
     EARLY_STAGE_MAX,
@@ -166,6 +167,73 @@ class SpikeCandidate:
     minutes_per_game: float   # the player's own recent-5-games average
     is_starter: bool
     minutes_gap: float        # injured player's recent minutes − this player's
+    depth_position: str | None = None  # Rotowire chart column shared with the injured player
+    depth_slot: int | None = None      # his slot there (1 = starter)
+    backs_injured: bool = False        # the slot immediately behind the injured player's
+    depth_rel: int | None = None       # his distance behind the injured player in that
+                                       # column's live order (1 = direct backup; None or
+                                       # ≤ 0 = the chart does not put him behind)
+
+
+class ChartRow(NamedTuple):
+    """One depth-chart slot: ``slot`` 1 = the starter in that column, ``flag``
+    Rotowire's injury tag ('', Prob, Ques, Doubt, Out, OFS). Rows the name resolver
+    could not pin to a store player carry player_id '' — they keep their place in
+    the column's live order but never become candidates."""
+    slot: int
+    player_id: str
+    flag: str = ""
+
+
+# Rotowire flags meaning the player will not absorb minutes (excluded from a
+# column's live order). Probable/Questionable stay — they may still play.
+_OUT_FLAGS = {"out", "doubt", "ofs"}
+
+
+def spike_depth_distances(chart: dict[str, dict[str, list[ChartRow]]] | None,
+                          team: str, injured_pid: str) -> dict[str, tuple[str, int, int]]:
+    """player_id → (column, his slot there, distance behind the injured player).
+
+    Distance lives in the column's LIVE order — every row Rotowire does not flag
+    Out/Doubt/OFS, ordered by slot — and counts how far behind the injured player
+    the candidate sits: 1 is the direct backup. Rotowire pins a long-term injury to
+    the bottom of its column (Turner sat C6 "Out" while the active rotation kept
+    C1–C5), so a flagged injured player with nothing live below him reads as the
+    column head and every live player's distance counts from the top of the
+    rotation. Players charted ABOVE the injured player get ≤ 0: charted, but not
+    behind him — the minutes order keeps them.
+    """
+    if not chart:
+        return {}
+    cols = chart.get(team) or {}
+    out: dict[str, tuple[str, int, int]] = {}
+    for pos in sorted(cols):
+        rows = sorted(cols[pos])
+        me = next((r for r in rows if r.player_id == injured_pid), None)
+        if me is None:
+            continue
+        my_flag = me.flag.casefold() in _OUT_FLAGS
+        live = [r for r in rows if r.flag.casefold() not in _OUT_FLAGS]
+        if my_flag and not any(r.slot > me.slot for r in live):
+            # Pinned to the column bottom (Rotowire's long-term-injury layout): the
+            # whole live rotation backs him up, counted from the top of the column.
+            me_pos = -1
+        elif not my_flag:
+            # Rotowire still lists him live: the players after him in the column back
+            # him up, counted from his own row.
+            me_pos = next(i for i, r in enumerate(live) if r.player_id == injured_pid)
+        else:
+            # Flagged mid-column (Rotowire's fresh-injury layout, e.g. C1 "Out"): he
+            # is removed and the next live player shifts into his spot, so distances
+            # count from just before that player.
+            me_pos = sum(1 for r in live if r.slot < me.slot) - 1
+        for idx, r in enumerate(live):
+            if r.player_id == injured_pid or not r.player_id:
+                continue
+            d = idx - me_pos
+            if r.player_id not in out or d < out[r.player_id][2]:
+                out[r.player_id] = (pos, r.slot, d)
+    return out
 
 
 @dataclass(frozen=True)
@@ -176,6 +244,7 @@ class UsageSpike:
     injured_status: str       # OUT | QUESTIONABLE
     injured_minutes: float    # the injured player's recent-5-games average
     candidates: tuple[SpikeCandidate, ...]
+    depth_basis: str = "minutes"  # "chart" when the injured player is charted, else "minutes"
 
 
 @dataclass(frozen=True)
@@ -187,7 +256,8 @@ class SpikeWatch:
 
 
 def injury_usage_spikes(store, league_id: str, as_of: str,
-                        *, max_candidates: int = 3) -> SpikeWatch:
+                        *, max_candidates: int = 3,
+                        chart: dict[str, dict[str, list[ChartRow]]] | None = None) -> SpikeWatch:
     """The usage-spike watch: who absorbs an injured teammate's minutes?
 
     An OUT designation is unpriced opportunity for the rest of that NBA team — the box
@@ -201,6 +271,17 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
     3. ranked by CURRENT minutes — the next man up: the most-established teammate who
        still has real room (the ≥ ``SPIKE_MIN_GAP`` gap filter stays as the room gate) —
        capped at ``max_candidates``.
+
+    ``chart`` (optional, the Rotowire depth-chart feed as NBA team → position column →
+    its ``ChartRow``s) sharpens step 3's ordering from "most minutes" to "who actually
+    backs whom": candidates charted BEHIND the injured player in a column they share
+    rank by that distance — his direct backup (distance 1) first — and everyone the
+    chart does not place behind him keeps the current-minutes order behind them.
+    Rotowire pins a long-term injury to the bottom of its column, so the distance
+    reads the column's live order (see ``spike_depth_distances``). Minutes stay the
+    order WITHIN the minutes tier, and the whole re-rank degrades to the minutes
+    order wherever the chart is silent (no feed, paywalled team, uncharted injured
+    player or candidate), so the watch never claims a chart it does not have.
 
     The output names the *watch*, not a projection: the engine does not yet propagate an
     injury's minutes to a teammate's projection (each player is projected from his own
@@ -251,6 +332,9 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
         if inj_pos is None or not inj_pos.position:
             continue
         inj_slots = set(inj_pos.position.split("-"))
+        # The charted view of the injured player: his Rotowire columns ({} when no
+        # feed / paywalled team / uncharted player — the minutes order then rules).
+        dist = spike_depth_distances(chart, team, pid)
         candidates: list[SpikeCandidate] = []
         for pid2 in team_ids_by_team.get(team, []):
             if pid2 == pid:
@@ -270,16 +354,35 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
             gap = injured_min - mins2
             if gap < SPIKE_MIN_GAP:
                 continue
+            # His chart standing relative to the injured player: the closest shared
+            # column decides — distance 1 is the direct backup, anything behind him
+            # ranks by distance, charted-but-not-behind and uncharted fall to the
+            # minutes tier.
+            hit = dist.get(pid2)
+            d_pos = d_slot = d_rel = None
+            backs = False
+            if hit:
+                d_pos, d_slot, d_rel = hit
+                backs = d_rel == 1
             candidates.append(SpikeCandidate(
                 pid2, names.get(pid2, pid2), pos2.position, round(mins2, 1),
-                hist2[-1].is_starter, round(gap, 1)))
+                hist2[-1].is_starter, round(gap, 1),
+                depth_position=d_pos, depth_slot=d_slot, backs_injured=backs,
+                depth_rel=d_rel))
         # Next man up: rank by CURRENT minutes. Minutes flow up the rotation, not to
         # the deepest benchwarmer — ranked by minutes_gap until 2026-11-02, which led
         # with 4-5 min benchwarmers whose theoretical +29 "room" was last-in-rotation
         # fiction, ahead of the 23-min sixth man who actually inherits the minutes
         # (Tim, "a bit off on most cases"). The SPIKE_MIN_GAP filter above still
-        # guarantees every candidate has real room to gain.
+        # guarantees every candidate has real room to gain. The Rotowire chart (when
+        # the injured player is charted) re-orders that minutes list — players charted
+        # BEHIND him rank by chart distance (his direct backup first), the rest keep
+        # the minutes order (stable sort).
         candidates.sort(key=lambda c: -c.minutes_per_game)
+        if dist:
+            candidates.sort(key=lambda c: (0, c.depth_rel)
+                            if c.depth_rel is not None and c.depth_rel >= 1 else (1, 0))
         spikes.append(UsageSpike(pid, names.get(pid, pid), team, "OUT",
-                                 round(injured_min, 1), tuple(candidates[:max_candidates])))
+                                 round(injured_min, 1), tuple(candidates[:max_candidates]),
+                                 depth_basis="chart" if dist else "minutes"))
     return SpikeWatch(as_of, spikes)

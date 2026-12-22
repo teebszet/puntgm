@@ -13,13 +13,15 @@ docs/webtools.md). Three views over the same snapshot:
 - ``changes``: status transitions of the last ``changes_days`` days — the
   persisted form of the digest's refresh-log "status: X OUT -> ACTIVE" lines,
   read from the availability fold (current row vs the row before it).
-- ``usage_spikes``: ``engine.signals.injury_usage_spikes`` verbatim — the same
-  engine the digest rendered. Who absorbs an injured teammate's minutes: fresh
-  OUT designations on rostered players with real recent minutes, candidates =
-  same-position teammates who are not OUT themselves, ranked by current minutes
-  (the next man up). The engine does not re-price a teammate's projection when
-  a teammate goes out, so this stays the watch list, not a projection — the
-  caveat rides the payload for the page to carry.
+- ``usage_spikes``: ``engine.signals.injury_usage_spikes`` — the same engine the
+  digest rendered, sharpened by the Rotowire depth-chart feed (Tim, 2026-12-21 "yes
+  do it"): candidates charted behind the injured player in a column they share rank
+  by that distance — his direct backup first — and the current-minutes order fills
+  the tier below and every chart-silent case (no feed yet, Rotowire paywalls most
+  teams logged-out, uncharted players). Who absorbs an injured teammate's minutes
+  stays a watch list, not a projection — the engine does not re-price a teammate's
+  projection when a teammate goes out, and the caveat rides the payload for the
+  page to carry.
 
 Rostered-only by contract: the digest was a team-decision surface, and the wire
 board already shows an OUT chip for wire players. Freshness is the snapshot's
@@ -136,9 +138,25 @@ def injury_watch_payload(
     changes.sort(key=lambda r: _status_rank(r["to_status"]))
     changes.sort(key=lambda r: r["date"], reverse=True)
 
-    from fantasy_gm.engine.signals import injury_usage_spikes
+    from fantasy_gm.engine.signals import ChartRow, injury_usage_spikes
 
-    watch = injury_usage_spikes(store, league_id, as_of)
+    # The Rotowire chart as NBA team → position column → its rows, ordered by slot.
+    # Rows the name resolver could not pin to a store player id ride along as
+    # provenance (name + team) and keep their place in the column's live order but
+    # chart nobody; the engine treats an uncharted player as "no chart for him".
+    chart: dict[str, dict[str, list[ChartRow]]] = {}
+    chart_rows = store.depth_chart_asof(as_of)
+    chart_known_from = None
+    chart_teams: set[str] = set()
+    chart_sources: set[str] = set()
+    for r in chart_rows:
+        chart_known_from = r["known_from"]
+        chart_teams.add(r["team"])
+        chart_sources.add(r["source"])
+        col = chart.setdefault(r["team"], {}).setdefault(r["position"], [])
+        col.append(ChartRow(r["slot"], r["player_id"], r["injury"]))
+
+    watch = injury_usage_spikes(store, league_id, as_of, chart=chart or None)
     usage_spikes = [
         {
             "player_id": s.injured_player_id,
@@ -146,6 +164,7 @@ def injury_watch_payload(
             "nba_team": s.injured_team,
             "status": s.injured_status,
             "minutes": s.injured_minutes,
+            "depth_basis": s.depth_basis,
             "candidates": [
                 {
                     "player_id": c.player_id,
@@ -154,6 +173,10 @@ def injury_watch_payload(
                     "minutes_per_game": c.minutes_per_game,
                     "is_starter": c.is_starter,
                     "minutes_gap": c.minutes_gap,
+                    "depth_position": c.depth_position,
+                    "depth_slot": c.depth_slot,
+                    "backs_injured": c.backs_injured,
+                    "depth_rel": c.depth_rel,
                 }
                 for c in s.candidates
             ],
@@ -169,4 +192,6 @@ def injury_watch_payload(
         "injuries": injuries,
         "changes": changes,
         "usage_spikes": usage_spikes,
+        "depth_chart": {"known_from": chart_known_from, "teams": len(chart_teams),
+                        "source": sorted(chart_sources)[0] if chart_sources else None},
     }
