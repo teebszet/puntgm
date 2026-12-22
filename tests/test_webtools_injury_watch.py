@@ -240,7 +240,7 @@ def test_usage_spikes_rank_who_actually_backs_whom():
     assert depth_row["backs_injured"] is False
     assert depth_row["depth_rel"] == 2
     # The feed's provenance rides the payload for the page's coverage note.
-    assert payload["depth_chart"] == {"known_from": AS_OF, "teams": 1}
+    assert payload["depth_chart"] == {"known_from": AS_OF, "teams": 1, "source": "rotowire"}
 
 
 def test_usage_spikes_rank_a_pinned_long_term_injury_from_the_column_head():
@@ -307,4 +307,4 @@ def test_usage_spikes_fall_back_when_the_chart_is_silent():
     for c in s["candidates"]:
         assert c["backs_injured"] is False
         assert c["depth_position"] is None and c["depth_slot"] is None
-    assert payload["depth_chart"] == {"known_from": None, "teams": 0}
+    assert payload["depth_chart"] == {"known_from": None, "teams": 0, "source": None}

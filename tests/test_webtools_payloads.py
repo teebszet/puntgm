@@ -185,6 +185,57 @@ def test_games_remaining_prices_covering_read_not_fold():
     assert games_remaining(s, league, f"{league}.t.9", "2026-11-30") == 2
 
 
+def test_games_remaining_nets_doubtful_not_questionable():
+    """Tim's go (2026-12-23) ships the 2026-12-10 offer: a DOUBTFUL player's games
+    net out like an OUT's (the 12-10 live-page gap was exactly the doubtful pair's
+    games), while QUESTIONABLE still prices — the 2026-12-23 calibration probes
+    found Yahoo counting questionable players' games (receipts in
+    WORK_LOGS/2026-12-23-GAMES-REMAINING-CALIBRATION.md; games_remaining docstring)."""
+    from fantasy_gm.data.store import Store
+    from fantasy_gm.models import Availability, ForwardRoster, Matchup
+
+    s = Store(":memory:")
+    league = "yahoo-478.l.25733"
+    for tid in ("8", "9"):
+        s.add_team(league, tid, f"Team {tid}")
+    s.add_matchup(Matchup(league, 7, "2026-11-30", "2026-12-13", f"{league}.t.8", f"{league}.t.9"))
+    season = "2026-27"
+    s.add_forward_roster([
+        ForwardRoster("P1", season, "ATL", 1, "2026-11-01"),   # healthy, 2 games
+        ForwardRoster("P2", season, "MEM", 1, "2026-11-01"),   # DOUBTFUL, 3 games -> net
+        ForwardRoster("P3", season, "OKC", 1, "2026-11-01"),   # QUESTIONABLE, 2 games -> count
+    ])
+    s.upsert_lineups(league, [
+        (f"{league}.t.8", "P1", "PG"),
+        (f"{league}.t.8", "P2", "Util"),
+        (f"{league}.t.8", "P3", "BN"),
+    ], known_from="2026-11-30")
+    s.add_availability([
+        Availability("P2", "DOUBTFUL", "2026-12-04", "yahoo", 1.0),
+        Availability("P3", "QUESTIONABLE", "2026-12-04", "yahoo", 1.0),
+    ])
+
+    as_of = "2026-12-10"
+
+    def game(gid, day, home, away):
+        s.conn.execute(
+            """INSERT INTO games(game_id, season, game_date, home_team, away_team)
+               VALUES (?,?,?,?,?)""",
+            (gid, season, day, home, away))
+    s.conn.commit()
+
+    game("g1", "2026-12-11", "ATL", "PHI")
+    game("g2", "2026-12-13", "DET", "ATL")
+    game("g3", "2026-12-10", "MEM", "POR")
+    game("g4", "2026-12-11", "MEM", "SAC")
+    game("g5", "2026-12-12", "POR", "MEM")
+    game("g6", "2026-12-11", "OKC", "NOP")
+    game("g7", "2026-12-13", "OKC", "PHX")
+
+    full = f"{league}.t.8"
+    assert games_remaining(s, league, full, as_of) == 4  # 2 ATL + 2 OKC; the doubtful's 3 MEM net out
+
+
 # --- Yahoo-actuals banked base (2026-12-06) -------------------------------------
 #
 # The Matchup tab banks Yahoo's own weekly totals when they align with the store's

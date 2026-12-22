@@ -195,6 +195,63 @@ function checkTables(label) {
       "the payload carries the depth-chart feed provenance");
     assert(wire.textContent.includes(`${String(d.n_rostered)} rostered players read`),
       "the meta line carries the rostered count");
+    // Font-size uniformity gate (Tim, 2026-12-23 round 2): inside the usage table
+    // (the one flagged twice), every element must RESOLVE to the cell's inherited
+    // size — no concrete font-size declaration may win the cascade. The changes /
+    // injury tables keep their badge chips (11.5px in their own cells, by design);
+    // the mid chips here resolve .chip (11.5px, earlier) vs .chip.mid (inherit,
+    // later, same specificity) → inherit, which is this resolver's positive control.
+    if (spkT) {
+      const rules = [];
+      const fontSizeOf = (style) => {
+        const m = /(?:^|;)\s*font-size\s*:\s*([^;]+)/i.exec(style.cssText || "");
+        return m ? m[1].trim() : null;
+      };
+      for (const sheet of window.document.styleSheets) {
+        let sheetRules;
+        try { sheetRules = sheet.cssRules; } catch { continue; }
+        for (const rule of sheetRules) {
+          // jsdom populates cssText but stubs per-property getters, so the value
+          // is read off cssText rather than style.fontSize.
+          const value = rule.style && rule.selectorText ? fontSizeOf(rule.style) : null;
+          if (value && rule.selectorText) {
+            rules.push({
+              sel: rule.selectorText,
+              value,
+              specificity: [
+                (rule.selectorText.match(/#[\w-]+/g) || []).length,
+                (rule.selectorText.match(/[.[]|:not/g) || []).length,
+                (rule.selectorText.match(/(^|[\s>+~])[\w-]+/g) || []).length],
+              order: rules.length,
+            });
+          }
+        }
+      }
+      assert(rules.length > 0, "the stylesheet carries font-size rules for the resolver");
+      assert(rules.some((r) => r.sel === ".chip" && r.value === "11.5px")
+        && rules.some((r) => r.sel === ".chip.mid" && r.value === "inherit"),
+        "the resolver sees the chip size pair (.chip 11.5px / .chip.mid inherit)");
+      const concrete = (r) => !/^(inherit|initial|unset)$/.test(r.value);
+      const winner = (el) => {
+        const hits = rules.filter((r) => { try { return el.matches(r.sel); } catch { return false; } });
+        hits.sort((a, b) =>
+          a.specificity[0] - b.specificity[0] || a.specificity[1] - b.specificity[1]
+          || a.specificity[2] - b.specificity[2] || a.order - b.order);
+        return hits[hits.length - 1];
+      };
+      const midChips = [...spkT.querySelectorAll(".chip.mid")];
+      assert(midChips.length > 0, "usage table carries mid chips for the resolver's control");
+      for (const chip of midChips) {
+        const w = winner(chip);
+        assert(w && w.value === "inherit",
+          `mid chip resolves to inherit (got ${w ? w.value : "no rule"} from ${w ? w.sel : "—"})`);
+      }
+      for (const el of spkT.querySelectorAll("td, td *")) {
+        const w = winner(el);
+        assert(!w || !concrete(w),
+          `"${el.textContent.trim().slice(0, 30)}" resolves to concrete font-size ${w ? w.value : "?"} via ${w ? w.sel : "—"}`);
+      }
+    }
     console.log(`PASS wire tab (injuries ${d.injuries.length}, changes ${d.changes.length},`
       + ` spikes ${d.usage_spikes.length})`);
   }

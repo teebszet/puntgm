@@ -32,6 +32,11 @@ _RATE_CATS = frozenset(PERCENTAGE_CATEGORIES)
 # games still count toward it (verified live 2026-11-30, counter basis above).
 _IL_SLOTS = frozenset({"IL", "IR"})
 
+# Designations whose games Yahoo's counter nets entirely (games_remaining docstring
+# carries the evidence): OUT verified live 2026-11-30; DOUBTFUL verified against the
+# 2026-12-10 live page gap. QUESTIONABLE still counts (2026-12-23 calibration probes).
+_NETTED_STATUSES = frozenset({"OUT", "DOUBTFUL"})
+
 
 def _round_cat(cat: str, value: float) -> float:
     return round(value, 3 if cat in _RATE_CATS else 1)
@@ -53,12 +58,17 @@ def games_remaining(store, league_id: str, team_id: str, as_of: str) -> int | No
     2026-11-30 (all 12 teams' counters fetched; Tim's team read exactly 54):
     every rostered player outside the IL whose NBA team still plays in the
     period — bench players count, IL never does, a player currently OUT prices
-    zero (Yahoo's counter nets current OUTs). The window is Yahoo's matchup
-    span, not a fixed 7-day week: Yahoo re-spans weeks around NBA-Cup breaks
-    (week 7 stretched to Nov 30..Dec 13), and the healed store calendar
-    (``yahoo_matchup_calendar_refresh``) carries that span, so the counter sums
-    each player's team's unscored-or-future games from ``max(period_start,
-    as_of)`` through ``period_end``.
+    zero (Yahoo's counter nets current OUTs). DOUBTFUL nets too: 2026-12-10 the
+    tab read two games high on the opponent while Yahoo's page carried the
+    lower count, and the gap was exactly the doubtful pair's games (Tim's
+    report; recalibrated against the live counter 2026-12-23, whose probes are
+    receipted in WORK_LOGS/2026-12-23-GAMES-REMAINING-CALIBRATION.md —
+    QUESTIONABLE players' games still count, so they stay priced in). The
+    window is Yahoo's matchup span, not a fixed 7-day week: Yahoo re-spans
+    weeks around NBA-Cup breaks (week 7 stretched to Nov 30..Dec 13), and the
+    healed store calendar (``yahoo_matchup_calendar_refresh``) carries that
+    span, so the counter sums each player's team's unscored-or-future games
+    from ``max(period_start, as_of)`` through ``period_end``.
 
     Returns ``None`` when the team has no active matchup in the store.
     """
@@ -78,7 +88,7 @@ def games_remaining(store, league_id: str, team_id: str, as_of: str) -> int | No
         if slot in _IL_SLOTS:
             continue
         av = store.availability_asof(pid, as_of)
-        if av is not None and av.status == "OUT":
+        if av is not None and av.status in _NETTED_STATUSES:
             continue
         nba_team = store.player_team(pid, as_of)
         if nba_team:

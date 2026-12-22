@@ -1,1 +1,1 @@
-vendored from fantasy_gm@b7333d503917875dd118acbbeaec8be046a01f02 at 2026-12-21T06:04:28.504081+00:00
+vendored from fantasy_gm@fc4f69c4777cbcfad3f37f5a6b43b7e5283dc2f0 at 2026-12-22T17:52:19.055169+00:00
