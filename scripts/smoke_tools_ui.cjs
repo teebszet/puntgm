@@ -181,6 +181,18 @@ function checkTables(label) {
       assert(firstCand && "backs_injured" in firstCand && "depth_rel" in firstCand
         && "depth_position" in firstCand,
         "candidates carry the depth-chart fields (backs_injured, depth_rel, depth_position)");
+      // Measured regime (Tim, 2027-01-02): once games have been played since the
+      // injury, candidates cite the games they measured — no static "room" field.
+      assert(!("minutes_gap" in firstCand),
+        "the retired room field (minutes_gap) is gone from the payload");
+      for (const c of d.usage_spikes[0].candidates) {
+        assert("evidence_games" in c && "minutes_delta" in c && "usage_delta" in c
+          && "post_minutes" in c && "new_role" in c,
+          "candidates carry the measured fields (evidence_games, minutes_delta, usage_delta, post_minutes, new_role)");
+        if (c.evidence_games > 0 && (c.minutes_delta != null || c.new_role))
+          assert(wire.textContent.includes("since out"),
+            "a measured candidate renders his delta since the injury");
+      }
       assert("depth_basis" in d.usage_spikes[0], "each spike carries its ranking basis");
     }
     // Section order (Tim, 2026-12-21): fresh changes → usage watch → full list.

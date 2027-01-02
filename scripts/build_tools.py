@@ -201,12 +201,25 @@ async function loadInjuryWatch(el) {
   const depthTag = c => c.depth_position == null ? '' :
     (c.backs_injured ? ` · direct backup at ${esc(c.depth_position)}`
       : (c.depth_rel >= 2 ? ` · +${esc(c.depth_rel)} depth at ${esc(c.depth_position)}` : ''));
+  // Measured rows cite the games they measured (delta since the injury, his level
+  // now); day-0 rows carry only the chart/minutes read — nothing is measured yet.
+  const candTxt = c => {
+    const signed = x => `${x >= 0 ? "+" : ""}${x.toFixed(1)}`;
+    const core = c.evidence_games > 0 && (c.minutes_delta != null || c.new_role)
+      ? `${esc(c.position)}, ${c.minutes_delta != null
+          ? `${esc((c.minutes_per_game - c.minutes_delta).toFixed(1))} → ${esc(c.minutes_per_game.toFixed(1))} min/gm (${esc(signed(c.minutes_delta))} since out)`
+          : `new role, ${esc((c.post_minutes || 0).toFixed(1))} min/gm since out`}`
+      : `${esc(c.position)}, ${esc(c.minutes_per_game.toFixed(1))} min/gm`;
+    const fga = c.evidence_games > 0 && c.usage_delta != null && c.usage_delta > 0
+      ? `, +${esc(c.usage_delta.toFixed(1))} fga` : '';
+    const ev = c.evidence_games > 0 ? `, ${esc(String(c.evidence_games))} gm` : '';
+    const role = c.is_starter ? ', starter' : '';
+    return `${esc(c.name)} (${core}${fga}${ev}${role}${depthTag(c)})`;
+  };
   const spk = d.usage_spikes.map(s => `<tr>
     <td class="l">${esc(s.name)} (${esc(s.nba_team)}, ${chipMid(s.status)})
       was ${esc(s.minutes.toFixed(1))} min/gm</td>
-    <td class="l">${s.candidates.map(c => `${esc(c.name)}
-      (${esc(c.position)}, ${esc(c.minutes_per_game.toFixed(1))} min/gm,
-      ${c.is_starter ? 'starter' : 'bench'}, +${esc(c.minutes_gap.toFixed(1))} min room${depthTag(c)})`).join('; ')}</td></tr>`).join('');
+    <td class="l">${s.candidates.map(candTxt).join('; ')}</td></tr>`).join('');
   const chartNote = d.depth_chart && d.depth_chart.known_from
     ? ` · depth chart ${esc(d.depth_chart.source || 'Rotowire')} covers ${esc(String(d.depth_chart.teams))}/30 teams` : '';
   el.insertAdjacentHTML('beforeend', `
@@ -223,9 +236,11 @@ async function loadInjuryWatch(el) {
       <th class="l">Watch</th></tr></thead><tbody>${spk}</tbody></table></div>
       <p class="foot">Watch list, not a projection: the engine does not yet re-price a
       teammate's projection when a teammate goes out — candidates are his same-position
-      teammates who are not OUT themselves. Ranking: the daily depth chart where it has
-      the team (his direct backup first, then charted depth), current minutes everywhere
-      the chart is silent.</p>` : ''}
+      teammates who are not OUT themselves. Ranking: once games have been played since
+      the injury, the roles it measurably expanded (minutes gained over his baseline),
+      biggest current role first — the numbers cite the games they measured. Before
+      that first game, the daily depth chart (his direct backup first, then charted
+      depth), current minutes everywhere the chart is silent.</p>` : ''}
     ${inj ? `<p class="meta">Full injury list:</p>
       <div class="tscroll"><table><thead><tr><th class="l">Player</th><th>NBA</th>
       <th>Status</th><th>Since</th><th>min/gm</th><th>gm left</th><th class="l">Reason</th></tr></thead>
