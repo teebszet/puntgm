@@ -172,11 +172,15 @@ def injury_watch_payload(
                     "position": c.position,
                     "minutes_per_game": c.minutes_per_game,
                     "is_starter": c.is_starter,
-                    "minutes_gap": c.minutes_gap,
                     "depth_position": c.depth_position,
                     "depth_slot": c.depth_slot,
                     "backs_injured": c.backs_injured,
                     "depth_rel": c.depth_rel,
+                    "evidence_games": c.evidence_games,
+                    "minutes_delta": c.minutes_delta,
+                    "usage_delta": c.usage_delta,
+                    "post_minutes": c.post_minutes,
+                    "new_role": c.new_role,
                 }
                 for c in s.candidates
             ],

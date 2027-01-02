@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import statistics
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import NamedTuple
 
 from fantasy_gm.config import (
@@ -151,12 +151,26 @@ class SignalEngine:
 
 # A designation this fresh counts as "injury news": its minutes are up for grabs.
 SPIKE_NEWS_DAYS = 14
-# A candidate matters when his recent minutes sit at least this far below the injured
-# player's — room to absorb, not a co-starter.
-SPIKE_MIN_GAP = 8.0
+# A candidate matters when he is already a rotation player (this many minutes
+# before the injury) or the injury has already re-priced him with enough games
+# to trust (SPIKE_MIN_EVIDENCE_GAMES post-injury games).
+SPIKE_MIN_CAND_MIN = 8.0
+SPIKE_MIN_EVIDENCE_GAMES = 2
+# A candidate's role must have grown by at least this much (minutes per game over
+# his baseline) for the injury to count as HIS opportunity — the measured tier is
+# "roles the injury expanded", not every minute wiggle the box score shows.
+SPIKE_MIN_GAIN = 4.0
 # The injured player must have actually logged these minutes in his last games for
 # "minutes available" to mean anything.
 SPIKE_MIN_INJURED_MIN = 16.0
+# How many post-injury games feed a candidate's measured baseline (bounded: the
+# designation is fresh, so this window is short anyway).
+SPIKE_POST_GAMES = 6
+# How recent a candidate's pre-injury baseline must be: only games within this many
+# days of the injury's anchor count. A rotation player benched a month before the
+# injury (his old 30-minute baseline is the coach's past decision, not his going-in
+# role) reads as a new rotation role, not as a downgrade.
+SPIKE_BASELINE_DAYS = 21
 
 
 @dataclass(frozen=True)
@@ -166,13 +180,19 @@ class SpikeCandidate:
     position: str
     minutes_per_game: float   # the player's own recent-5-games average
     is_starter: bool
-    minutes_gap: float        # injured player's recent minutes − this player's
-    depth_position: str | None = None  # Rotowire chart column shared with the injured player
+    depth_position: str | None = None  # depth-chart column shared with the injured player
     depth_slot: int | None = None      # his slot there (1 = starter)
     backs_injured: bool = False        # the slot immediately behind the injured player's
     depth_rel: int | None = None       # his distance behind the injured player in that
                                        # column's live order (1 = direct backup; None or
                                        # ≤ 0 = the chart does not put him behind)
+    evidence_games: int = 0            # team games played since the injured player's last one
+    minutes_delta: float | None = None # his minutes per game since, minus his pre-injury
+                                       # baseline (None without a baseline)
+    usage_delta: float | None = None   # the same delta on field-goal attempts
+    post_minutes: float | None = None  # his minutes per game since the injury
+    new_role: bool = False             # no pre-injury baseline: the injury handed him a
+                                       # rotation role he did not have
 
 
 class ChartRow(NamedTuple):
@@ -244,7 +264,8 @@ class UsageSpike:
     injured_status: str       # OUT | QUESTIONABLE
     injured_minutes: float    # the injured player's recent-5-games average
     candidates: tuple[SpikeCandidate, ...]
-    depth_basis: str = "minutes"  # "chart" when the injured player is charted, else "minutes"
+    depth_basis: str = "minutes"  # "measured" once teammates have games since the
+                                  # injury, else "chart"/"minutes" (the day-0 read)
 
 
 @dataclass(frozen=True)
@@ -260,33 +281,43 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
                         chart: dict[str, dict[str, list[ChartRow]]] | None = None) -> SpikeWatch:
     """The usage-spike watch: who absorbs an injured teammate's minutes?
 
-    An OUT designation is unpriced opportunity for the rest of that NBA team — the box
-    score cannot say who takes the minutes, but it does say who plays the same position
-    and how many minutes each currently sits on. The watch is:
+    Measured first, theory second. The 2026-11 build ranked candidates by theory
+    alone — a "room" gate (candidates had to sit >= ``SPIKE_MIN_GAP`` minutes below
+    the injured player) plus current minutes plus the chart's backup order — and
+    missed the players who actually absorbed: when Chicago's Jalen Smith (25.8 mpg)
+    went OUT, the watch named bench-warmers whose minutes went flat or negative
+    while Nic Claxton (a starter, so ABOVE the injured player — the gate excluded
+    him) gained minutes and rookie Caleb Wilson (under the minutes floor) took a
+    21-minute role (Tim, 2027-01-02: "those suggested minutes changes are mostly
+    wrong"). ``usage_role`` carries every logged game's minutes and attempts, so
+    the floor's answer was already in the store — the watch now reads it:
 
     1. every rostered player with an OUT designation, dated within ``SPIKE_NEWS_DAYS``,
        whose recent-5-games minutes are real (``SPIKE_MIN_INJURED_MIN``);
-    2. his NBA-team teammates listed at the same position (overlap on any shared slot,
-       so "G-F" matches "F" or "G") who are not OUT themselves;
-    3. ranked by CURRENT minutes — the next man up: the most-established teammate who
-       still has real room (the ≥ ``SPIKE_MIN_GAP`` gap filter stays as the room gate) —
-       capped at ``max_candidates``.
+    2. his NBA-team teammates at a shared position — overlap on any listed slot ("G-F"
+       matches "F" or "G") or charted in a depth column he holds — who are not OUT
+       themselves. No room gate: a starter ABOVE the injured player absorbs too;
+    3. the injury's anchor is the injured player's last game before the OUT landed.
+       Once any teammate has played past it, candidates rank by the ROLE THE INJURY
+       HANDED THEM: the measured tier is the players whose minutes actually grew
+       (≥ ``SPIKE_MIN_GAIN`` over their pre-injury baseline — the candidate's games
+       within ``SPIKE_BASELINE_DAYS`` of the anchor, last 5; a brand-new rotation
+       role, no baseline, qualifies by existing and carries ``new_role``), ordered by
+       the size of the role they now hold — the starter whose minutes visibly
+       expanded leads the bench risers with the larger raw deltas. Attempts delta,
+       chart distance and minutes break ties; ``depth_basis`` reads "measured";
+    4. before that first game (day 0) nothing is measured, so the fallback reads:
+       candidates charted BEHIND the injured player rank by distance (his direct
+       backup first), then by ROOM — minutes below the injured player's — descending,
+       the season's best day-0 predictor (76-event backtest, top-1 19.7% vs 10.5% for
+       the old room GATE, whose defect was excluding the starters, not its ordering);
+       ``depth_basis`` reads "chart" or "minutes".
 
-    ``chart`` (optional, the Rotowire depth-chart feed as NBA team → position column →
-    its ``ChartRow``s) sharpens step 3's ordering from "most minutes" to "who actually
-    backs whom": candidates charted BEHIND the injured player in a column they share
-    rank by that distance — his direct backup (distance 1) first — and everyone the
-    chart does not place behind him keeps the current-minutes order behind them.
-    Rotowire pins a long-term injury to the bottom of its column, so the distance
-    reads the column's live order (see ``spike_depth_distances``). Minutes stay the
-    order WITHIN the minutes tier, and the whole re-rank degrades to the minutes
-    order wherever the chart is silent (no feed, paywalled team, uncharted injured
-    player or candidate), so the watch never claims a chart it does not have.
-
-    The output names the *watch*, not a projection: the engine does not yet propagate an
-    injury's minutes to a teammate's projection (each player is projected from his own
-    trailing distribution), so this is the read that surfaces who to watch, not a
-    projection that re-prices him.
+    ``chart`` (optional, the depth-chart feed as NBA team → position column → its
+    ``ChartRow``s) carries step 4 and step 3's tiebreakers; Rotowire's pinned-injury
+    layout is handled by ``spike_depth_distances``. The output names the *watch*, not
+    a projection: nothing here re-prices a teammate's projection — but every
+    measured row now cites the games it measured.
     """
     state = store.league_state_asof(league_id, as_of)
     rostered = set().union(set(), *(set(v) for v in state.rosters.values()))
@@ -299,7 +330,7 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
     today = date.fromisoformat(as_of)
 
     # Rostered players currently OUT, with real recent minutes.
-    out: list[tuple[str, float]] = []
+    out: list[tuple[str, float, str]] = []
     for pid in sorted(rostered):
         avail = store.availability_asof(pid, as_of)
         if avail is None or avail.status != "OUT":
@@ -315,7 +346,7 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
         recent = statistics.fmean([u.minutes for u in hist[-5:]])
         if recent < SPIKE_MIN_INJURED_MIN:
             continue
-        out.append((pid, recent))
+        out.append((pid, recent, avail.known_from))
 
     # Teammates by NBA team, read once: player_universe's team column is the last logged
     # team, so a player whose current team differs is re-checked against player_team.
@@ -324,7 +355,7 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
         team_ids_by_team.setdefault(t, []).append(pid2)
 
     spikes: list[UsageSpike] = []
-    for pid, injured_min in out:
+    for pid, injured_min, out_from in out:
         team = store.player_team(pid, as_of)
         if not team:
             continue
@@ -332,10 +363,23 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
         if inj_pos is None or not inj_pos.position:
             continue
         inj_slots = set(inj_pos.position.split("-"))
-        # The charted view of the injured player: his Rotowire columns ({} when no
-        # feed / paywalled team / uncharted player — the minutes order then rules).
+        # The injured player's own chart columns: a teammate charted in any of them
+        # shares his rotation space even where the listed positions disagree.
+        inj_cols: set[str] = set()
+        if chart:
+            for pos, rows in (chart.get(team) or {}).items():
+                if any(r.player_id == pid for r in rows):
+                    inj_cols.add(pos)
+        # The injury's anchor: the injured player's last game before the OUT landed —
+        # his minutes stopped there, so "since" reads exactly the games he missed.
+        hist = store.usage_role_history(pid, as_of)
+        pre_out = [u for u in hist if u.known_from < out_from]
+        anchor = pre_out[-1].known_from if pre_out else \
+            (date.fromisoformat(out_from) - timedelta(days=1)).isoformat()
         dist = spike_depth_distances(chart, team, pid)
+
         candidates: list[SpikeCandidate] = []
+        measured_any = False
         for pid2 in team_ids_by_team.get(team, []):
             if pid2 == pid:
                 continue
@@ -343,21 +387,42 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
             if avail2 is not None and avail2.status == "OUT":
                 continue
             pos2 = positions.get(pid2)
-            if pos2 is None or not pos2.position:
-                continue
-            if not (inj_slots & set(pos2.position.split("-"))):
+            shares = bool(pos2 and pos2.position
+                          and (inj_slots & set(pos2.position.split("-"))))
+            if not shares and inj_cols:
+                shares = any(r.player_id == pid2
+                             for c in inj_cols for r in (chart[team].get(c) or []))
+            if not shares:
                 continue
             hist2 = store.usage_role_history(pid2, as_of)
             if len(hist2) < 2:
                 continue
             mins2 = statistics.fmean([u.minutes for u in hist2[-5:]])
-            gap = injured_min - mins2
-            if gap < SPIKE_MIN_GAP:
+            base_floor = (date.fromisoformat(anchor) - timedelta(days=SPIKE_BASELINE_DAYS)).isoformat()
+            pre2 = [u for u in hist2 if base_floor <= u.known_from <= anchor]
+            post2 = [u for u in hist2 if u.known_from > anchor]
+            has_base = len(pre2) >= SPIKE_MIN_EVIDENCE_GAMES
+            pre_min = statistics.fmean([u.minutes for u in pre2[-5:]]) if has_base else None
+            pre_fga = statistics.fmean([u.fga for u in pre2[-5:]]) if has_base else None
+            post2 = post2[-SPIKE_POST_GAMES:]
+            post_min = statistics.fmean([u.minutes for u in post2]) if post2 else None
+            post_fga = statistics.fmean([u.fga for u in post2]) if post2 else None
+            d_min = (round(post_min - pre_min, 1)
+                     if pre_min is not None and post_min is not None else None)
+            d_fga = (round(post_fga - pre_fga, 1)
+                     if pre_fga is not None and post_fga is not None else None)
+            new_role = bool(post2) and not has_base
+            # Pool: rotation players (real minutes before the injury) and candidates
+            # the injury has already re-priced with enough games to trust. A deep
+            # scrub with one garbage-time game stays out — one game measures nothing.
+            if has_base:
+                if pre_min < SPIKE_MIN_CAND_MIN and len(post2) < SPIKE_MIN_EVIDENCE_GAMES:
+                    continue
+            elif post_min is None or post_min < SPIKE_MIN_CAND_MIN \
+                    or len(post2) < SPIKE_MIN_EVIDENCE_GAMES:
                 continue
             # His chart standing relative to the injured player: the closest shared
-            # column decides — distance 1 is the direct backup, anything behind him
-            # ranks by distance, charted-but-not-behind and uncharted fall to the
-            # minutes tier.
+            # column decides — distance 1 is the direct backup.
             hit = dist.get(pid2)
             d_pos = d_slot = d_rel = None
             backs = False
@@ -365,24 +430,58 @@ def injury_usage_spikes(store, league_id: str, as_of: str,
                 d_pos, d_slot, d_rel = hit
                 backs = d_rel == 1
             candidates.append(SpikeCandidate(
-                pid2, names.get(pid2, pid2), pos2.position, round(mins2, 1),
-                hist2[-1].is_starter, round(gap, 1),
+                pid2, names.get(pid2, pid2), pos2.position if pos2 else "",
+                round(mins2, 1), bool(hist2[-1].is_starter),
                 depth_position=d_pos, depth_slot=d_slot, backs_injured=backs,
-                depth_rel=d_rel))
-        # Next man up: rank by CURRENT minutes. Minutes flow up the rotation, not to
-        # the deepest benchwarmer — ranked by minutes_gap until 2026-11-02, which led
-        # with 4-5 min benchwarmers whose theoretical +29 "room" was last-in-rotation
-        # fiction, ahead of the 23-min sixth man who actually inherits the minutes
-        # (Tim, "a bit off on most cases"). The SPIKE_MIN_GAP filter above still
-        # guarantees every candidate has real room to gain. The Rotowire chart (when
-        # the injured player is charted) re-orders that minutes list — players charted
-        # BEHIND him rank by chart distance (his direct backup first), the rest keep
-        # the minutes order (stable sort).
-        candidates.sort(key=lambda c: -c.minutes_per_game)
-        if dist:
-            candidates.sort(key=lambda c: (0, c.depth_rel)
-                            if c.depth_rel is not None and c.depth_rel >= 1 else (1, 0))
+                depth_rel=d_rel, evidence_games=len(post2),
+                minutes_delta=d_min, usage_delta=d_fga,
+                post_minutes=round(post_min, 1) if post_min is not None else None,
+                new_role=new_role))
+            if d_min is not None or (new_role and post_min is not None):
+                measured_any = True
+
+        if measured_any:
+            # Measured: the injury has happened on the floor. The measured tier is
+            # the roles the injury EXPANDED — candidates whose minutes actually grew
+            # by SPIKE_MIN_GAIN (a new rotation role qualifies by existing at all) —
+            # ordered by the size of the role they now hold: the starter whose
+            # minutes visibly expanded leads the bench risers with the largest raw
+            # deltas (Tim, 2027-01-02, on Smith→CHI: "it's clearly claxton who gets
+            # more minutes and usage"). The unmeasured tail orders by room (the
+            # day-0 read, the season's best predictor); usage delta, chart distance
+            # and player id break ties.
+            grew = lambda c: (
+                (c.minutes_delta is not None and c.minutes_delta >= SPIKE_MIN_GAIN)
+                or (c.new_role and (c.post_minutes or 0.0) >= SPIKE_MIN_CAND_MIN))
+
+            def _key(c: SpikeCandidate):
+                if grew(c):
+                    return (0, -c.minutes_per_game,
+                            -(c.usage_delta if c.usage_delta is not None else -99.0),
+                            (0, c.depth_rel) if (c.depth_rel is not None
+                                                 and c.depth_rel >= 1) else (1, 0),
+                            c.player_id)
+                return (1, c.minutes_per_game - injured_min,
+                        (0, c.depth_rel) if (c.depth_rel is not None
+                                             and c.depth_rel >= 1) else (1, 0),
+                        c.player_id)
+            candidates.sort(key=_key)
+            basis = "measured"
+        else:
+            # Day 0: no game since the injury, so nothing is measured. The chart's
+            # read leads (his direct backup first, charted depth next), then ROOM —
+            # minutes below the injured player's — descending: on the season's real
+            # OUT events that ordering predicted the eventual absorber best
+            # (scripts/backtest_usage_spikes.py, 76 events: top-1 19.7% vs 10.5% for
+            # the old room GATE, whose defect was excluding the starters, not its
+            # ordering). The SPIKE_MIN_CAND_MIN floor keeps the 4-minute
+            # benchwarmers the 2026-11-02 correction complained about out of the pool.
+            candidates.sort(key=lambda c: (
+                (0, c.depth_rel) if (c.depth_rel is not None and c.depth_rel >= 1)
+                else (1, c.minutes_per_game - injured_min),
+                c.player_id))
+            basis = "chart" if dist else "minutes"
         spikes.append(UsageSpike(pid, names.get(pid, pid), team, "OUT",
                                  round(injured_min, 1), tuple(candidates[:max_candidates]),
-                                 depth_basis="chart" if dist else "minutes"))
+                                 depth_basis=basis))
     return SpikeWatch(as_of, spikes)
